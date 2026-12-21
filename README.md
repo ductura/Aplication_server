@@ -52,7 +52,7 @@ pnpm dev                   # http://localhost:3110
 
 ## Prijava iz Institution_servera (ARH-S7b)
 
-Iza zastavice `DUCTURA_ADMIN_PRIJAVA_SRV=1`, koja je zadano isključena, administrator platforme prijavljuje se preko Institution_servera. Dopušten je samo operater (AAI@EduHr uz potvrđen FIDO2). `GET /api/admin/prijava/srv` šalje preglednik na Institution_server. On vraća jednokratni kod na `GET /api/admin/prijava/srv/povratak`, a ovaj poslužitelj kod razmjenjuje izravno s Institution_serverom uz `DUCTURA_OPERATOR_EXCHANGE_TOKEN`. Sesija traje najviše 15 minuta. Dok je zastavica uključena, lokalna prijava lozinkom vraća `404`, a lokalne sesije ne vrijede. Rute na Institution_serveru su prijedlog koji potvrđuje njegov ugovor (ARH-S7c). Pojedinosti su u [`docs/arh-s7-trag-radnji.md`](docs/arh-s7-trag-radnji.md).
+Iza zastavice `DUCTURA_ADMIN_PRIJAVA_SRV=1`, koja je zadano isključena, administrator platforme prijavljuje se preko Institution_servera. Dopušten je samo operater (AAI@EduHr uz potvrđen FIDO2). `GET /api/admin/prijava/srv` šalje preglednik na Institution_server. On vraća jednokratni kod na `GET /api/admin/prijava/srv/povratak`, a ovaj poslužitelj kod razmjenjuje izravno s Institution_serverom uz `DUCTURA_OPERATOR_EXCHANGE_TOKEN`. Preglednik do obje rute dolazi samo kroz Aplication_front, koji uz `DUCTURA_ADMIN_FRONT_TOKEN` prosljeđuje adresu klijenta; pokušaji su ograničeni po toj adresi. Sesija traje najviše 15 minuta. Dok je zastavica uključena, lokalna prijava lozinkom vraća `404`, a lokalne sesije ne vrijede. Pojedinosti su u [`docs/arh-s7-trag-radnji.md`](docs/arh-s7-trag-radnji.md).
 
 ## Trag radnji administratora
 
