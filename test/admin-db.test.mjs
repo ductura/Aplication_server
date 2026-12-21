@@ -12,7 +12,10 @@ import pg from "pg";
 import { migracije, primijeniMigracije } from "../admin/migrate.js";
 import { AdminGreska, stvoriAdmina } from "../admin/stvori.js";
 import * as jaRoute from "../app/api/admin/ja/route.js";
+import * as povratakRoute from "../app/api/admin/prijava/srv/povratak/route.js";
 import * as prijavaRoute from "../app/api/admin/prijava/route.js";
+import { STATE_KOLACIC, stateIzTajne } from "../admin/prijava-srv.js";
+import { provjeriSrvToken } from "../lib/admin-sesija.js";
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const STVORI = fileURLToPath(new URL("../admin/stvori.js", import.meta.url));
@@ -57,6 +60,10 @@ const tragKonzole = async () =>
 
 test("trag_radnji is append-only: UPDATE, DELETE and TRUNCATE are refused", async () => {
   await pool.query("INSERT INTO admin.trag_radnji (izvor, akter, radnja) VALUES ('web', 'ana', 'prijava')");
+  // An operator from Institution_server is named by its account id (ARH-S7b).
+  await pool.query(
+    "INSERT INTO admin.trag_radnji (izvor, akter, radnja) VALUES ('web', '5b0c1d2e-3f40-4a5b-8c6d-7e8f90a1b2c3', 'prijava')",
+  );
   for (const sql of [
     "UPDATE admin.trag_radnji SET akter = 'ivo'",
     "DELETE FROM admin.trag_radnji",
@@ -226,4 +233,59 @@ test("pnpm admin:stvori: password from stdin only, never printed", async () => {
   for (const out of izlazi) assert.ok(!out.includes("Sinteticka"), out);
   const { rows } = await pool.query("SELECT korisnicko_ime FROM admin.platform_admin ORDER BY 1");
   assert.deepEqual(rows.map((x) => x.korisnicko_ime), ["ivo.admin", "utf.admin"]);
+});
+
+test("the return route of the operator login writes its row in the real trail and only then signs in", async (t) => {
+  const SUBJEKT = "7c1d2e3f-4a5b-4c6d-8e7f-90a1b2c3d4e5";
+  const KOD = "k".repeat(43);
+  const TAJNA = "s".repeat(43);
+  const okolina = {
+    DUCTURA_ADMIN_PRIJAVA_SRV: "1",
+    INSTITUTION_SERVER_PUBLIC_URL: "https://srv.example.hr",
+    INSTITUTION_SERVER_URL: "http://srv.interno:4000",
+    DUCTURA_OPERATOR_EXCHANGE_TOKEN: "a".repeat(40),
+    DUCTURA_ADMIN_FRONT_TOKEN: "f".repeat(40),
+  };
+  const prije = { ...process.env };
+  Object.assign(process.env, okolina);
+  t.after(() => {
+    for (const k of Object.keys(okolina)) {
+      if (k in prije) process.env[k] = prije[k];
+      else delete process.env[k];
+    }
+  });
+  t.mock.method(console, "error", () => {});
+  const razmjena = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({
+      subjekt: SUBJEKT,
+      uloga: "operator",
+      fido2PotvrdenoU: new Date(Date.now() - 60_000).toISOString(),
+      istjece: new Date(Date.now() + 10 * 60_000).toISOString(),
+    }));
+  const vrati = () =>
+    povratakRoute.GET(
+      new Request(`http://localhost/api/admin/prijava/srv/povratak?code=${KOD}&state=${stateIzTajne(TAJNA)}`, {
+        headers: { cookie: `${STATE_KOLACIC}=${TAJNA}` },
+      }),
+    );
+  const redovi = async () =>
+    (await pool.query("SELECT izvor, akter, radnja, pojedinosti FROM admin.trag_radnji WHERE akter = $1", [SUBJEKT])).rows;
+
+  const res = await vrati();
+  assert.equal(res.status, 303);
+  assert.equal(razmjena.mock.callCount(), 1);
+  assert.deepEqual(await redovi(), [{ izvor: "web", akter: SUBJEKT, radnja: "prijava", pojedinosti: { identitet: "srv" } }]);
+  const token = /^ductura_admin=([^;]+);/.exec(res.headers.getSetCookie()[0])?.[1];
+  assert.equal(provjeriSrvToken(token), SUBJEKT);
+
+  // The table refuses the row: no session, and the state cookie is cleared.
+  await pool.query("ALTER TABLE admin.trag_radnji RENAME TO trag_radnji_sklonjen");
+  try {
+    const pad = await vrati();
+    assert.equal(pad.status, 500);
+    assert.deepEqual(pad.headers.getSetCookie().map((k) => k.split("=")[0]), [STATE_KOLACIC]);
+  } finally {
+    await pool.query("ALTER TABLE admin.trag_radnji_sklonjen RENAME TO trag_radnji");
+  }
+  assert.equal((await redovi()).length, 1);
 });
