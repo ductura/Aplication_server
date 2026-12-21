@@ -207,6 +207,7 @@ export async function iskoristiKod({ code, state }, { interniUrl, token }, { doh
   return { subjekt, istjeceMs };
 }
 
+const POTVRDA_ISTJECE = "Potvrda sigurnosnim ključem uskoro istječe. Potvrdi ponovno ključem, pa pokreni prijavu.";
 const STATUS = { kod: 401, uloga: 403, odgovor: 502, token: 503, nedostupno: 503 };
 const GRESKA = {
   kod: "prijava_istekla",
@@ -229,18 +230,20 @@ export function napraviPovratak({
     if (odbij) return odbij;
     // The state cookie is single use: it is cleared on every answer below.
     const obrisi = brisanjeStatea();
-    const pokusaj = ogranicenje.zauzmi([klijentIzZahtjeva(request, konfiguracija.frontToken)], sad());
-    if (!pokusaj.dopusteno) return previse(pokusaj.retryAfterS, [obrisi]);
     const upit = new URL(request.url).searchParams;
     const code = upit.getAll("code");
     const state = upit.getAll("state");
     const kolacic = vrijednostiKolacica(request.headers.get("cookie"), imeStatea());
     const ispravanUpit = code.length === 1 && state.length === 1 && SLUCAJNO.test(code[0]) && SLUCAJNO.test(state[0]);
+    // A malformed address reaches nobody, so it is no attempt.
     if (!ispravanUpit) return json({ greska: "neispravan_povratak" }, 400, [obrisi]);
+    const pokusaj = ogranicenje.zauzmi([klijentIzZahtjeva(request, konfiguracija.frontToken)], sad());
+    if (!pokusaj.dopusteno) return previse(pokusaj.retryAfterS, [obrisi]);
     const istiPreglednik = kolacic.length === 1 && SLUCAJNO.test(kolacic[0]) && isti(state[0], stateIzTajne(kolacic[0]));
     if (!istiPreglednik) {
       // The code came to a browser that did not start this login. It is spent at
       // Institution_server, so nobody can use it later; the answer is discarded.
+      console.error(JSON.stringify({ event: "admin_prijava_srv", razlog: "state" }));
       await iskoristi({ code: code[0], state: state[0] }, konfiguracija, { sad }).catch(() => {});
       return json({ greska: "neispravan_povratak" }, 400, [obrisi]);
     }
@@ -256,7 +259,8 @@ export function napraviPovratak({
     try {
       sesija = izdajSrvToken(r.subjekt, r.istjeceMs, sad());
     } catch (err) {
-      if (err instanceof RangeError) return json({ greska: "prijava_neuspjesna" }, 401, [obrisi]);
+      // The security key was used too long ago to leave a usable session.
+      if (err instanceof RangeError) return json({ greska: "potvrda_istjece", poruka: POTVRDA_ISTJECE }, 409, [obrisi]);
       throw err;
     }
     // No session without its row in admin.trag_radnji (ARH-S7). The code is
