@@ -9,10 +9,11 @@
 //      fresh FIDO2 confirmation, then sends the browser back to
 //      /api/admin/prijava/srv/povratak?code=...&state=...
 //   3. The code is redeemed once, server to server, at RAZMJENA_PUTANJA with
-//      DUCTURA_APS_PRIJAVA_TOKEN; the answer names the operator's account id.
+//      DUCTURA_OPERATOR_EXCHANGE_TOKEN; the answer names the operator's
+//      account id. Any answer but 200 is a refusal.
 //   4. This server writes the trail row and issues its own short session.
-// No password is involved here. The paths and the answer's shape are this
-// side's proposal; Institution_server confirms them in its contract (ARH-S7c).
+// No password is involved here. Paths, body and answers follow the contract of
+// Institution_server (ARH-S7c, Institution_server #1868 and #1872).
 import { randomBytes, timingSafeEqual } from "node:crypto";
 
 import {
@@ -25,7 +26,7 @@ import {
 import { procitajOgranicenoTijelo } from "../lib/ograniceno-tijelo.js";
 import { zapisiTrag } from "./trag.js";
 
-export const POCETAK_PUTANJA = "/api/v1/operator/aps-prijava";
+export const POCETAK_PUTANJA = "/api/v1/ops/aps-prijava";
 export const RAZMJENA_PUTANJA = "/internal/v1/operator-prijava/iskoristi";
 export const STATE_KOLACIC = "ductura_admin_srv_state";
 const STATE_PUTANJA = "/api/admin/prijava/srv";
@@ -66,12 +67,12 @@ function bazniUrl(vrijednost, ime) {
  * @returns {{javniUrl: string, interniUrl: string, token: string}}
  */
 export function srvKonfiguracija(env = process.env) {
-  const token = env.DUCTURA_APS_PRIJAVA_TOKEN;
+  const token = env.DUCTURA_OPERATOR_EXCHANGE_TOKEN;
   if (typeof token !== "string" || token.length < 32 || !/^[!-~]+$/.test(token)) {
-    throw new Error("DUCTURA_APS_PRIJAVA_TOKEN nije zadan (najmanje 32 znaka)");
+    throw new Error("DUCTURA_OPERATOR_EXCHANGE_TOKEN nije zadan (najmanje 32 znaka)");
   }
   if (token === env.DUCTURA_PROVISIONING_TOKEN) {
-    throw new Error("DUCTURA_APS_PRIJAVA_TOKEN mora se razlikovati od DUCTURA_PROVISIONING_TOKEN");
+    throw new Error("DUCTURA_OPERATOR_EXCHANGE_TOKEN mora se razlikovati od DUCTURA_PROVISIONING_TOKEN");
   }
   return {
     javniUrl: bazniUrl(env.INSTITUTION_SERVER_PUBLIC_URL, "INSTITUTION_SERVER_PUBLIC_URL"),
@@ -118,7 +119,7 @@ export function napraviPocetak({ konfiguriraj = srvKonfiguracija, slucajno = () 
 
 /**
  * The redeemed identity, or the closed reason it was refused.
- * @returns {Promise<{subjekt: string, istjeceMs: number} | {odbijeno: "kod" | "uloga" | "odgovor" | "token" | "nedostupno"}>}
+ * @returns {Promise<{subjekt: string, istjeceMs: number} | {odbijeno: "kod" | "uloga" | "odgovor" | "nedostupno"}>}
  */
 export async function iskoristiKod({ code, state }, { interniUrl, token }, { dohvati = fetch, sad = Date.now } = {}) {
   let res;
@@ -127,7 +128,7 @@ export async function iskoristiKod({ code, state }, { interniUrl, token }, { doh
     res = await dohvati(`${interniUrl}${RAZMJENA_PUTANJA}`, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify({ code, state }),
+      body: JSON.stringify({ kod: code, state }),
       redirect: "error",
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
@@ -135,9 +136,12 @@ export async function iskoristiKod({ code, state }, { interniUrl, token }, { doh
   } catch {
     return { odbijeno: "nedostupno" };
   }
+  // Institution_server answers 401 alike for a bad token and for an unknown,
+  // used or expired code, another state or a revoked operator; 400 means this
+  // side sent a malformed body, 404 that the exchange is not configured there.
   const s = res.status;
-  if ([400, 404, 409, 410].includes(s)) return { odbijeno: "kod" };
-  if (s === 401 || s === 403) return { odbijeno: "token" };
+  if (s === 401) return { odbijeno: "kod" };
+  if (s === 400) return { odbijeno: "odgovor" };
   if (s !== 200) return { odbijeno: "nedostupno" };
   let o;
   try {
@@ -162,12 +166,11 @@ export async function iskoristiKod({ code, state }, { interniUrl, token }, { doh
   return { subjekt, istjeceMs };
 }
 
-const STATUS = { kod: 401, uloga: 403, odgovor: 502, token: 503, nedostupno: 503 };
+const STATUS = { kod: 401, uloga: 403, odgovor: 502, nedostupno: 503 };
 const GRESKA = {
   kod: "prijava_neuspjesna",
   uloga: "nije_operater",
   odgovor: "prijava_nije_dostupna",
-  token: "prijava_nije_dostupna",
   nedostupno: "prijava_nije_dostupna",
 };
 

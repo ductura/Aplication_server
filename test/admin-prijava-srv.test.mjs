@@ -35,7 +35,7 @@ const ENV = {
   DUCTURA_ADMIN_PRIJAVA_SRV: "1",
   INSTITUTION_SERVER_PUBLIC_URL: "https://srv.example.hr/",
   INSTITUTION_SERVER_URL: "http://srv.interno:4000",
-  DUCTURA_APS_PRIJAVA_TOKEN: "a".repeat(40),
+  DUCTURA_OPERATOR_EXCHANGE_TOKEN: "a".repeat(40),
   DUCTURA_PROVISIONING_TOKEN: "p".repeat(40),
 };
 
@@ -90,12 +90,12 @@ test("configuration: both URLs and a login token distinct from the provisioning 
   assert.deepEqual(srvKonfiguracija(ENV), {
     javniUrl: "https://srv.example.hr",
     interniUrl: "http://srv.interno:4000",
-    token: ENV.DUCTURA_APS_PRIJAVA_TOKEN,
+    token: ENV.DUCTURA_OPERATOR_EXCHANGE_TOKEN,
   });
   for (const over of [
-    { DUCTURA_APS_PRIJAVA_TOKEN: "" },
-    { DUCTURA_APS_PRIJAVA_TOKEN: "a".repeat(31) },
-    { DUCTURA_APS_PRIJAVA_TOKEN: ENV.DUCTURA_PROVISIONING_TOKEN },
+    { DUCTURA_OPERATOR_EXCHANGE_TOKEN: "" },
+    { DUCTURA_OPERATOR_EXCHANGE_TOKEN: "a".repeat(31) },
+    { DUCTURA_OPERATOR_EXCHANGE_TOKEN: ENV.DUCTURA_PROVISIONING_TOKEN },
     { INSTITUTION_SERVER_PUBLIC_URL: undefined },
     { INSTITUTION_SERVER_PUBLIC_URL: "ftp://srv.example.hr" },
     { INSTITUTION_SERVER_URL: "https://u:p@srv.interno" },
@@ -186,7 +186,6 @@ test("return: no trail row means no session; refusals map to closed answers with
       ["kod", 401, "prijava_neuspjesna"],
       ["uloga", 403, "nije_operater"],
       ["odgovor", 502, "prijava_nije_dostupna"],
-      ["token", 503, "prijava_nije_dostupna"],
       ["nedostupno", 503, "prijava_nije_dostupna"],
     ]) {
       const res = await napraviPovratak({
@@ -227,14 +226,18 @@ test("exchange: one POST with the login token; the answer is checked field by fi
   assert.equal(opcije.method, "POST");
   assert.equal(opcije.redirect, "error");
   assert.equal(opcije.headers.authorization, `Bearer ${KONFIG.token}`);
-  assert.deepEqual(JSON.parse(opcije.body), { code: KOD, state: STATE });
+  assert.equal(opcije.headers["content-type"], "application/json");
+  assert.deepEqual(JSON.parse(opcije.body), { kod: KOD, state: STATE });
+  assert.ok(opcije.body.length <= 1024, "the contract caps the body at 1024 B");
 
   const ocekivano = [
-    [dohvati(410, {}), "kod"],
-    [dohvati(404, {}), "kod"],
-    [dohvati(400, {}), "kod"],
-    [dohvati(401, {}), "token"],
-    [dohvati(403, {}), "token"],
+    [dohvati(401, ""), "kod"],
+    [dohvati(400, { greska: "neispravan_unos" }), "odgovor"],
+    [dohvati(404, {}), "nedostupno"],
+    [dohvati(503, {}), "nedostupno"],
+    [dohvati(403, {}), "nedostupno"],
+    [dohvati(410, {}), "nedostupno"],
+    [dohvati(201, odgovorSrv()), "nedostupno"],
     [dohvati(500, {}), "nedostupno"],
     [dohvati(302, {}), "nedostupno"],
     [async () => { throw new TypeError("fetch failed"); }, "nedostupno"],
