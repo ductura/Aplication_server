@@ -2,7 +2,9 @@
 // (contract Ductus#2028 c.6993786629 §3.4). A platform admin signs in with a
 // user name and a password; the answer to every failed attempt is the same
 // 401 prijava_neuspjesna, and the password hash is checked even when the name
-// does not exist. Attempts are limited per name and per IP.
+// does not exist. Attempts are limited per name and per client address; the
+// address comes from Aplication_front together with DUCTURA_ADMIN_FRONT_TOKEN
+// (lib/adresa-klijenta.js), never from a forwarding header.
 //
 // O1 (ARH-S7): this local password login is outside provisioning; the identity
 // of an operator moves to Institution_server (AAI + FIDO2). Kept until then,
@@ -17,6 +19,7 @@ import {
   prijavaIzSrv,
   tajna,
 } from "../lib/admin-sesija.js";
+import { BEZ_ADRESE, BEZ_DOKAZA, klijentIzZahtjeva } from "../lib/adresa-klijenta.js";
 import { procitajOgranicenTekst } from "../lib/ograniceno-tijelo.js";
 import { MAX_DULJINA, lazniHash, provjeriLozinku } from "./lozinka.js";
 import { OgranicenjePokusaja } from "./ogranicenje.js";
@@ -35,12 +38,6 @@ export function normalizirajIme(ime) {
   return KORISNICKO_IME.test(n) ? n : null;
 }
 
-/** The address the nearest proxy saw: the last X-Forwarded-For entry. */
-export function ipIzZahtjeva(request) {
-  const zadnji = (request.headers.get("x-forwarded-for") ?? "").split(",").at(-1).trim();
-  return zadnji && zadnji.length <= 64 ? zadnji : "nepoznata";
-}
-
 async function nadjiHashIzBaze(korisnickoIme) {
   const { rows } = await dohvatiPool().query(
     "SELECT lozinka_hash FROM admin.platform_admin WHERE korisnicko_ime = $1",
@@ -50,10 +47,34 @@ async function nadjiHashIzBaze(korisnickoIme) {
 }
 
 const zadanoOgranicenje = new OgranicenjePokusaja();
+// Requests without a known address share a key, so it allows far more attempts:
+// it only bounds the work of hashing, and the limit per name still holds.
+const zadanoZajednicko = new OgranicenjePokusaja({ najvise: 100 });
+
+/** Reserves an attempt by name and by client, or none of them. */
+function zauzmiPokusaj({ ime, klijent, ogranicenje, zajednicko, now }) {
+  const poImenu = ime ? [`ime:${ime}`] : [];
+  if (klijent !== BEZ_ADRESE && klijent !== BEZ_DOKAZA) return ogranicenje.zauzmi([`ip:${klijent}`, ...poImenu], now);
+  const skupno = zajednicko.zauzmi([klijent], now);
+  if (!skupno.dopusteno) return skupno;
+  const pokusaj = ogranicenje.zauzmi(poImenu, now);
+  if (!pokusaj.dopusteno) {
+    skupno.otpusti();
+    return pokusaj;
+  }
+  return {
+    dopusteno: true,
+    otpusti: () => {
+      pokusaj.otpusti();
+      skupno.otpusti();
+    },
+  };
+}
 
 export function napraviPrijavu({
   nadjiHash = nadjiHashIzBaze,
   ogranicenje = zadanoOgranicenje,
+  zajednicko = zadanoZajednicko,
   provjeri = provjeriLozinku,
   sad = Date.now,
   zapisi = zapisiTrag,
@@ -76,8 +97,8 @@ export function napraviPrijavu({
 
     const objekt = ulaz !== null && typeof ulaz === "object" && !Array.isArray(ulaz);
     const ime = objekt ? normalizirajIme(ulaz.korisnickoIme) : null;
-    const kljucevi = [`ip:${ipIzZahtjeva(request)}`, ...(ime ? [`ime:${ime}`] : [])];
-    const pokusaj = ogranicenje.zauzmi(kljucevi, sad());
+    const klijent = klijentIzZahtjeva(request, process.env.DUCTURA_ADMIN_FRONT_TOKEN);
+    const pokusaj = zauzmiPokusaj({ ime, klijent, ogranicenje, zajednicko, now: sad() });
     if (!pokusaj.dopusteno) {
       return json({ greska: "previse_pokusaja" }, 429, { "Retry-After": String(pokusaj.retryAfterS) });
     }
