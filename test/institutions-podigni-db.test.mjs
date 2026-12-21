@@ -12,12 +12,14 @@ import { primijeniMigracije } from "../institutions/migrate.js";
 import { podigniInstance, podigniNakonStvaranja } from "../institutions/podigni.js";
 import { popisInstitucija, stvoriInstituciju } from "../institutions/stvori.js";
 import { LAZNI_TOKEN, pokreniLazniInstitutionServer } from "../institutions/test-fixtures/lazni-institution-server.js";
-import { izdajToken } from "../lib/admin-sesija.js";
+import { izdajSrvToken, izdajToken } from "../lib/admin-sesija.js";
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const ISSUER = "http://localhost:8090";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const ENV = ["INSTITUTION_SERVER_URL", "DUCTURA_PROVISIONING_TOKEN", "DUCTURA_ADMIN_TOKEN_SECRET", "AAI_OIDC_ISSUER"];
+const OPERATER = "11111111-1111-4111-8111-111111111111";
+const DRUGI = "22222222-2222-4222-8222-222222222222";
+const ENV = ["INSTITUTION_SERVER_URL", "DUCTURA_PROVISIONING_TOKEN", "DUCTURA_ADMIN_TOKEN_SECRET", "AAI_OIDC_ISSUER", "DUCTURA_ADMIN_PRIJAVA_SRV"];
 const saved = Object.fromEntries(ENV.map((k) => [k, process.env[k]]));
 let pool;
 let lazni;
@@ -56,13 +58,13 @@ afterEach(() => {
   }
 });
 
-const stvori = (fakultetId, aaiDomena, racuni = { student: 3, teacher: 2, institution_admin: 1 }) =>
-  stvoriInstituciju({ fakultetId, aaiDomena, issuer: ISSUER, racuni }, { pool });
+const stvori = (fakultetId, aaiDomena, racuni = { student: 3, teacher: 2, institution_admin: 1 }, operater = OPERATER) =>
+  stvoriInstituciju({ fakultetId, aaiDomena, issuer: ISSUER, racuni }, { pool, operater });
 
 const stanje = async (id) =>
   (
     await pool.query(
-      `SELECT state, attempts, last_error, error_code, institution_server_id, activated_at
+      `SELECT state, attempts, operator_subject, last_error, error_code, institution_server_id, activated_at
        FROM institutions.instance_provisioning WHERE institution_id = $1`,
       [id],
     )
@@ -85,6 +87,8 @@ test("201: requested instances are sent to Institution_server and become aktivna
     aaiHomeOrg: "fpzg.example.hr",
     oidcIssuer: ISSUER,
     seats: { student: 200, teacher: 50, network_engineer: 3, institution_admin: 1 },
+    operatorSubject: OPERATER,
+    requestRef: `aps:${fpzg.id}`,
   });
   assert.equal(lazni.zahtjevi[0].headers.authorization, `Bearer ${LAZNI_TOKEN}`);
   for (const [inst, r] of [
@@ -118,7 +122,7 @@ for (const [status, body, kod] of [
   [409, { greska: "domena_zauzeta" }, "domena_zauzeta"],
   [400, { greska: "neispravan_unos", polje: "displayName" }, "neispravan_unos"],
 ]) {
-  test(`${status} ${kod}: greska with the code, final and not retried`, async () => {
+  test(`${status} ${kod}: greska with the code, not retried by the console run`, async () => {
     const { id } = await stvori("fpzg", "fpzg.example.hr");
     lazni.odgovor = () => ({ status, body });
     const [r] = await podigniInstance({ pool, klijent });
@@ -165,6 +169,59 @@ for (const [naziv, postavi, razlog] of [
   });
 }
 
+test("a request without an operator is reported and never sent", async () => {
+  const { id, provisioning } = await stvori("fpzg", "fpzg.example.hr", undefined, null);
+  assert.equal(provisioning.cekaOperatera, true);
+  const fer = await stvori("fer", "fer.example.hr");
+  const rez = await podigniInstance({ pool, klijent });
+  assert.deepEqual(rez.map((r) => [r.id, r.stanje]), [[id, null], [fer.id, "aktivna"]], "it does not hold up the others");
+  assert.equal(rez[0].cekaOperatera, true);
+  assert.match(rez[0].poruka, /operater/);
+  assert.equal(lazni.zahtjevi.length, 1);
+  const s = await stanje(id);
+  assert.deepEqual([s.state, s.attempts], ["zatrazena", 0]);
+
+  assert.equal((await podigniInstance({ pool, klijent, institutionId: id, operater: OPERATER }))[0].stanje, "aktivna");
+  assert.equal(lazni.zahtjevi[1].tijelo.operatorSubject, OPERATER);
+  assert.equal((await stanje(id)).operator_subject, OPERATER);
+});
+
+test("a request left in u_izradi before the operator existed waits, and an operator completes it", async () => {
+  const { id } = await stvori("fpzg", "fpzg.example.hr");
+  lazni.odgovor = () => ({ status: 503, body: {} });
+  await podigniInstance({ pool, klijent });
+  await pool.query("UPDATE institutions.instance_provisioning SET operator_subject = NULL WHERE institution_id = $1", [id]);
+  lazni.vratiZadano();
+  lazni.zahtjevi.length = 0;
+  assert.equal((await podigniInstance({ pool, klijent }))[0].cekaOperatera, true);
+  assert.equal(lazni.zahtjevi.length, 0);
+  assert.equal((await stanje(id)).attempts, 1);
+  assert.equal((await podigniInstance({ pool, klijent, institutionId: id, operater: DRUGI }))[0].stanje, "aktivna");
+  assert.equal(lazni.zahtjevi[0].tijelo.operatorSubject, DRUGI);
+});
+
+test("403 nije_operater: waits in u_izradi without an operator until another one retries", async () => {
+  const { id } = await stvori("fpzg", "fpzg.example.hr");
+  lazni.odgovor = (t) =>
+    t.operatorSubject === DRUGI
+      ? { status: 201, body: { institutionId: DRUGI, slug: t.slug, status: "aktivna" } }
+      : { status: 403, body: { greska: "nije_operater" } };
+  const [r] = await podigniInstance({ pool, klijent });
+  assert.deepEqual([r.stanje, r.cekaOperatera], ["u_izradi", true]);
+  const s = await stanje(id);
+  assert.deepEqual([s.state, s.operator_subject, s.error_code], ["u_izradi", null, null]);
+  assert.match(s.last_error, /nije_operater/);
+  await podigniInstance({ pool, klijent });
+  assert.equal(lazni.zahtjevi.length, 1, "the console run does not send a refused operator again");
+  assert.equal((await podigniInstance({ pool, klijent, institutionId: id, operater: DRUGI }))[0].stanje, "aktivna");
+});
+
+test("an operator is only accepted for one named institution", async () => {
+  await stvori("fpzg", "fpzg.example.hr");
+  await assert.rejects(podigniInstance({ pool, klijent, operater: OPERATER }), TypeError);
+  assert.equal(lazni.zahtjevi.length, 0);
+});
+
 test("a request another run is raising right now is skipped, not sent twice", async () => {
   const { id } = await stvori("fpzg", "fpzg.example.hr");
   const holder = await pool.connect();
@@ -181,7 +238,7 @@ test("a request another run is raising right now is skipped, not sent twice", as
   assert.equal((await podigniInstance({ pool, klijent }))[0].stanje, "aktivna");
 });
 
-test("state greska only follows u_izradi, carries a code and is final", async () => {
+test("state greska only follows u_izradi, carries a code and is final except for neispravan_unos", async () => {
   const { id } = await stvori("fpzg", "fpzg.example.hr");
   const set = (state, kod = "slug_zauzet") =>
     pool.query("UPDATE institutions.instance_provisioning SET state = $2, error_code = $3 WHERE institution_id = $1", [id, state, kod]);
@@ -199,6 +256,18 @@ test("state greska only follows u_izradi, carries a code and is final", async ()
     { code: "23514" },
     "institution_server_id only on aktivna",
   );
+  await assert.rejects(
+    pool.query("UPDATE institutions.instance_provisioning SET operator_subject = $2 WHERE institution_id = $1", [id, DRUGI]),
+    /operator of a finished request is immutable/,
+  );
+  const fer = await stvori("fer", "fer.example.hr");
+  const setFer = (state, kod) =>
+    pool.query("UPDATE institutions.instance_provisioning SET state = $2, error_code = $3 WHERE institution_id = $1", [fer.id, state, kod]);
+  await setFer("u_izradi", null);
+  await setFer("greska", "neispravan_unos");
+  await assert.rejects(setFer("zatrazena", null), /from greska/);
+  await setFer("u_izradi", null);
+  assert.equal((await stanje(fer.id)).state, "u_izradi");
 });
 
 test("podigniNakonStvaranja raises only that institution, and waits without configuration", async () => {
@@ -219,13 +288,15 @@ test("podigniNakonStvaranja raises only that institution, and waits without conf
 
 test("POST /api/admin/institutions raises the instance at once and answers with its state", async () => {
   process.env.DUCTURA_ADMIN_TOKEN_SECRET = "t".repeat(40);
+  process.env.DUCTURA_ADMIN_PRIJAVA_SRV = "1";
+  const srv = izdajSrvToken(OPERATER, Date.now() + 10 * 60_000, Date.now()).token;
   process.env.INSTITUTION_SERVER_URL = lazni.url;
   process.env.DUCTURA_PROVISIONING_TOKEN = LAZNI_TOKEN;
-  const post = (body) =>
+  const post = (body, token = srv) =>
     route.POST(
       new Request("http://localhost/api/admin/institutions", {
         method: "POST",
-        headers: { "content-type": "application/json", cookie: `ductura_admin=${izdajToken("ana")}` },
+        headers: { "content-type": "application/json", cookie: `ductura_admin=${token}` },
         body: JSON.stringify(body),
       }),
     );
@@ -235,6 +306,7 @@ test("POST /api/admin/institutions raises the instance at once and answers with 
   assert.equal(institucija.provisioning.stanje, "aktivna");
   assert.match(institucija.provisioning.institutionServerId, UUID);
   assert.equal(lazni.zahtjevi.length, 1);
+  assert.equal(lazni.zahtjevi[0].tijelo.operatorSubject, OPERATER);
   assert.deepEqual(lazni.zahtjevi[0].tijelo.seats, { student: 2, teacher: 0, network_engineer: 0, institution_admin: 1 });
 
   // Institution_server refuses: the institution is still created (201) and
@@ -251,4 +323,14 @@ test("POST /api/admin/institutions raises the instance at once and answers with 
   const res3 = await post({ fakultetId: "agr", aaiDomena: "agr.example.hr", issuer: ISSUER, racuni: { institution_admin: 1 } });
   assert.equal(res3.status, 201);
   assert.equal((await res3.json()).institucija.provisioning.stanje, "u_izradi");
+
+  // Signed in with the local list: no operator, so nothing is sent.
+  delete process.env.DUCTURA_ADMIN_PRIJAVA_SRV;
+  lazni.vratiZadano();
+  lazni.zahtjevi.length = 0;
+  const res4 = await post({ fakultetId: "pmf", aaiDomena: "pmf.example.hr", issuer: ISSUER, racuni: { institution_admin: 1 } }, izdajToken("ana"));
+  assert.equal(res4.status, 201);
+  const p4 = (await res4.json()).institucija.provisioning;
+  assert.deepEqual([p4.stanje, p4.cekaOperatera], ["zatrazena", true]);
+  assert.equal(lazni.zahtjevi.length, 0);
 });
