@@ -50,6 +50,10 @@ pnpm admin:stvori daniel   # pita lozinku dvaput, bez prikaza; najmanje 12 znako
 pnpm dev                   # http://localhost:3110
 ```
 
+## Trag radnji administratora
+
+Svaka radnja administratora platforme koja nešto mijenja (prijava, odjava, stvaranje institucije, novi pokušaj podizanja, `pnpm admin:stvori`, `pnpm instance:podigni`) upisuje red u `admin.trag_radnji`: tko, što, kada i nad kojom institucijom. Tablica se samo dopunjuje. Radnja se ne izvrši ako se red ne može upisati; odjava briše kolačić uvijek. Popis radnji i što odluka O1 iz plana ARHITEKTURA-ULOGA seli u Institution_server: [`docs/arh-s7-trag-radnji.md`](docs/arh-s7-trag-radnji.md).
+
 ## Ograničenje tijela zahtjeva
 
 Tijela zahtjeva čitaju se kroz `lib/ograniceno-tijelo.js` (`procitajOgranicenoTijelo`, `procitajOgranicenTekst`): neispravan ili preveliki `Content-Length` odbija se prije čitanja prvog bajta, a tijelo bez njega ili s lažnim brojem broji se tijekom strujanja i prekida čim prijeđe granicu. Prekoračenje daje `413`. Granice su 4 KB za `POST /api/admin/prijava` i 16 KB za `POST /api/admin/institutions`.

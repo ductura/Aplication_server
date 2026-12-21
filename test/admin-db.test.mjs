@@ -44,7 +44,52 @@ const hashOf = async (ime) =>
 test("migrations are recorded and a second run applies nothing", async () => {
   assert.deepEqual(await primijeniMigracije(pool), []);
   const { rows } = await pool.query("SELECT name FROM public.admin_migration ORDER BY name");
-  assert.deepEqual(rows.map((r) => r.name), ["0001_platform_admin.sql"]);
+  assert.deepEqual(rows.map((r) => r.name), ["0001_platform_admin.sql", "0002_trag_radnji.sql"]);
+});
+
+const tragKonzole = async () =>
+  (
+    await pool.query(
+      `SELECT radnja, pojedinosti->>'korisnickoIme' AS ime FROM admin.trag_radnji
+       WHERE izvor = 'konzola' AND radnja LIKE 'admin_%' ORDER BY id`,
+    )
+  ).rows;
+
+test("trag_radnji is append-only: UPDATE, DELETE and TRUNCATE are refused", async () => {
+  await pool.query("INSERT INTO admin.trag_radnji (izvor, akter, radnja) VALUES ('web', 'ana', 'prijava')");
+  for (const sql of [
+    "UPDATE admin.trag_radnji SET akter = 'ivo'",
+    "DELETE FROM admin.trag_radnji",
+    "TRUNCATE admin.trag_radnji",
+  ]) {
+    await assert.rejects(pool.query(sql), (err) => err.code === "55000" && /append-only/.test(err.message), sql);
+  }
+  for (const [izvor, akter, radnja] of [
+    ["web", null, "prijava"],
+    ["web", "Ana", "prijava"],
+    ["web", "ana", "brisanje"],
+    ["drugo", "ana", "prijava"],
+  ]) {
+    await assert.rejects(
+      pool.query("INSERT INTO admin.trag_radnji (izvor, akter, radnja) VALUES ($1, $2, $3)", [izvor, akter, radnja]),
+      (err) => err.code === "23514",
+      `${izvor} ${akter} ${radnja}`,
+    );
+  }
+});
+
+test("stvoriAdmina writes its trail row with the account change, never the password", async () => {
+  const prije = (await tragKonzole()).length;
+  await stvoriAdmina({ korisnickoIme: "trag.ana", lozinka: LOZINKA }, { pool });
+  await stvoriAdmina({ korisnickoIme: "trag.ana", lozinka: `${LOZINKA}2`, zamijeni: true }, { pool });
+  await assert.rejects(stvoriAdmina({ korisnickoIme: "trag.ana", lozinka: LOZINKA }, { pool }), AdminGreska);
+  const novi = (await tragKonzole()).slice(prije);
+  assert.deepEqual(novi, [
+    { radnja: "admin_stvoren", ime: "trag.ana" },
+    { radnja: "admin_lozinka_zamijenjena", ime: "trag.ana" },
+  ]);
+  const { rows } = await pool.query("SELECT pojedinosti::text AS p FROM admin.trag_radnji");
+  assert.ok(rows.every((r) => !r.p.includes(LOZINKA)));
 });
 
 test("platform_admin: CHECKs refuse unnormalised names and anything but an argon2id hash", async () => {
@@ -101,6 +146,9 @@ const prijavi = (body, ip) =>
 
 test("login through the real route and database, then /api/admin/ja with the cookie", async () => {
   await stvoriAdmina({ korisnickoIme: "ana", lozinka: LOZINKA }, { pool });
+  const prijave = async () =>
+    Number((await pool.query("SELECT count(*) AS n FROM admin.trag_radnji WHERE akter = 'ana' AND radnja = 'prijava'")).rows[0].n);
+  const prije = await prijave();
   let res = await prijavi({ korisnickoIme: "ana", lozinka: "kriva-lozinka-1" }, "192.0.2.1");
   assert.equal(res.status, 401);
   res = await prijavi({ korisnickoIme: "nema", lozinka: LOZINKA }, "192.0.2.2");
@@ -108,6 +156,7 @@ test("login through the real route and database, then /api/admin/ja with the coo
   res = await prijavi({ korisnickoIme: "ANA", lozinka: LOZINKA }, "192.0.2.3");
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { korisnickoIme: "ana" });
+  assert.equal(await prijave(), prije + 1, "one trail row for the one successful login");
   const cookie = res.headers.get("set-cookie").split(";")[0];
   res = jaRoute.GET(new Request("http://localhost/api/admin/ja", { headers: { cookie } }));
   assert.deepEqual(await res.json(), { korisnickoIme: "ana" });

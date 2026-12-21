@@ -46,6 +46,7 @@ const nedostupno = {
   dohvati: async () => assert.fail("database reached"),
   podigni: async () => assert.fail("Institution_server reached"),
   konfiguriraj: () => assert.fail("configuration read"),
+  zapisi: async () => assert.fail("trail written"),
 };
 
 test("no, forged or expired admin session: 401 on both routes before anything else runs", async () => {
@@ -109,10 +110,13 @@ test("POST ponovi on zatrazena or u_izradi makes one attempt and answers with th
   for (const prije of ["zatrazena", "u_izradi"]) {
     let stanje = prije;
     const pozivi = [];
+    const trag = [];
     const res = await obradiPonovi(zahtjev(prijavljen(), "POST"), ID, {
       dohvati: async () => detalj(stanje),
       konfiguriraj: () => ({ url: "http://x/internal/v1/institutions", token: "t" }),
+      zapisi: async (z) => trag.push(z),
       podigni: async (o) => {
+        assert.equal(trag.length, 1, "the trail row comes before the attempt");
         pozivi.push(o);
         stanje = "aktivna";
         return [{ id: ID, stanje: "aktivna" }];
@@ -121,6 +125,7 @@ test("POST ponovi on zatrazena or u_izradi makes one attempt and answers with th
     assert.equal(res.status, 200);
     assert.equal(pozivi.length, 1);
     assert.equal(pozivi[0].institutionId, ID);
+    assert.deepEqual(trag, [{ akter: "ana", radnja: "podizanje_ponovljeno", institutionId: ID, pojedinosti: { stanje: prije } }]);
     assert.equal((await res.json()).institucija.provisioning.stanje, "aktivna");
   }
 });
@@ -129,6 +134,7 @@ test("POST ponovi while another run holds the request: 409 u_toku; missing confi
   const res = await obradiPonovi(zahtjev(prijavljen(), "POST"), ID, {
     dohvati: async () => detalj("u_izradi"),
     konfiguriraj: () => ({ url: "http://x", token: "t" }),
+    zapisi: async () => {},
     podigni: async () => [{ id: ID, stanje: null, poruka: "zahtjev upravo podiže drugo pokretanje" }],
   });
   assert.equal(res.status, 409);
@@ -139,6 +145,7 @@ test("POST ponovi while another run holds the request: 409 u_toku; missing confi
   try {
     const bez = await obradiPonovi(zahtjev(prijavljen(), "POST"), ID, {
       dohvati: async () => detalj("zatrazena"),
+      zapisi: async () => assert.fail("no trail row without an attempt"),
       podigni: async () => assert.fail("Institution_server reached"),
     });
     assert.equal(bez.status, 503);
@@ -146,6 +153,20 @@ test("POST ponovi while another run holds the request: 409 u_toku; missing confi
   } finally {
     Object.assign(process.env, delete_);
   }
+});
+
+test("POST ponovi: when the trail row cannot be written, Institution_server is not called", async () => {
+  await assert.rejects(
+    obradiPonovi(zahtjev(prijavljen(), "POST"), ID, {
+      dohvati: async () => detalj("zatrazena"),
+      konfiguriraj: () => ({ url: "http://x", token: "t" }),
+      zapisi: async () => {
+        throw new Error("trag nedostupan");
+      },
+      podigni: async () => assert.fail("Institution_server reached without a trail row"),
+    }),
+    /trag nedostupan/,
+  );
 });
 
 test("wrong methods are 405 with Allow; OPTIONS is 204", () => {
