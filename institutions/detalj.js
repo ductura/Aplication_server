@@ -6,6 +6,7 @@
 // There is no separate attempts table: every attempt is recorded on the
 // instance_provisioning row (attempts, last_attempt_at, last_error, 0002),
 // so the history is that summary. Nothing here reads student content.
+import { zapisiTrag } from "../admin/trag.js";
 import { adminIzZahtjeva } from "../lib/admin-sesija.js";
 import { dohvatiPool } from "./db.js";
 import { konfiguracija, PodizanjeGreska, podigniInstance } from "./podigni.js";
@@ -76,15 +77,16 @@ export async function obradiDetalj(request, id, { dohvati = dohvatiDetalj } = {}
 /**
  * POST handler body: one attempt for an institution in zatrazena or u_izradi.
  * aktivna and greska are final: 409 without calling Institution_server.
- * `deps` (dohvati, podigni, konfiguriraj) are replaceable for tests.
+ * The attempt is made only after its row is in admin.trag_radnji (fail closed).
+ * `deps` (dohvati, podigni, konfiguriraj, zapisi) are replaceable for tests.
  */
 export async function obradiPonovi(
   request,
   id,
-  { dohvati = dohvatiDetalj, podigni = podigniInstance, konfiguriraj = konfiguracija } = {},
+  { dohvati = dohvatiDetalj, podigni = podigniInstance, konfiguriraj = konfiguracija, zapisi = zapisiTrag } = {},
 ) {
-  const denied = zabranjeno(request);
-  if (denied) return denied;
+  const admin = adminIzZahtjeva(request);
+  if (!admin) return json({ error: "nije_prijavljen" }, 401);
   const prije = await dohvati(id);
   if (!prije) return json({ error: "nepoznata_institucija" }, 404);
   const stanje = prije.provisioning.stanje;
@@ -96,6 +98,7 @@ export async function obradiPonovi(
     if (err instanceof PodizanjeGreska) return json({ error: "podizanje_nije_podeseno" }, 503);
     throw err;
   }
+  await zapisi({ akter: admin.korisnickoIme, radnja: "podizanje_ponovljeno", institutionId: prije.id, pojedinosti: { stanje } });
   const [rezultat] = await podigni({ klijent, institutionId: prije.id });
   // Another run holds the request, or it left zatrazena/u_izradi meanwhile:
   // no attempt was made by this call.

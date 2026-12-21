@@ -7,6 +7,7 @@ import { after, before, beforeEach, test } from "node:test";
 import pg from "pg";
 
 import * as route from "../app/api/admin/institutions/route.js";
+import { primijeniMigracije as primijeniAdminMigracije } from "../admin/migrate.js";
 import { migracije, primijeniMigracije } from "../institutions/migrate.js";
 import { InstitucijaGreska, popisInstitucija, stvoriInstituciju } from "../institutions/stvori.js";
 import { izdajToken } from "../lib/admin-sesija.js";
@@ -22,6 +23,8 @@ before(async () => {
   pool = new pg.Pool({ connectionString: DATABASE_URL, max: 6 });
   await pool.query("DROP SCHEMA IF EXISTS institutions CASCADE; DROP TABLE IF EXISTS public.institutions_migration");
   assert.deepEqual(await primijeniMigracije(pool), migracije().map((m) => m.name));
+  // Admin routes write admin.trag_radnji (ARH-S7).
+  await primijeniAdminMigracije(pool);
 });
 
 after(async () => {
@@ -119,6 +122,19 @@ test("roles not given get no accounts; the issuer can come from AAI_OIDC_ISSUER"
   } finally {
     delete process.env.AAI_OIDC_ISSUER;
   }
+});
+
+test("the institution and its trail row are one transaction: no row, no institution", async () => {
+  await pool.query(`CREATE FUNCTION public.fail_trag() RETURNS trigger LANGUAGE plpgsql AS
+    $$ BEGIN RAISE EXCEPTION 'trail unavailable'; END $$;
+    CREATE TRIGGER fail_trag BEFORE INSERT ON admin.trag_radnji FOR EACH ROW EXECUTE FUNCTION public.fail_trag()`);
+  try {
+    const ulaz = { fakultetId: "fpzg", aaiDomena: "fpzg.example.hr", issuer: ISSUER, racuni: { institution_admin: 1 } };
+    await assert.rejects(stvoriInstituciju(ulaz, { pool, trag: { akter: "ana" } }), /trail unavailable/);
+  } finally {
+    await pool.query("DROP TRIGGER fail_trag ON admin.trag_radnji; DROP FUNCTION public.fail_trag()");
+  }
+  assert.equal(await count("SELECT count(*) AS n FROM institutions.institution"), 0);
 });
 
 test("one faculty is one institution, and one AAI domain belongs to one institution", async () => {
@@ -236,9 +252,19 @@ test("POST and GET /api/admin/institutions over the real database", async () => 
     assert.equal(institucija.slug, "fer");
     assert.equal(institucija.provisioning.stanje, "zatrazena");
 
+    const trag = async () =>
+      (
+        await pool.query(
+          "SELECT izvor, akter, radnja, pojedinosti->>'fakultetId' AS fakultet FROM admin.trag_radnji WHERE institution_id = $1",
+          [institucija.id],
+        )
+      ).rows;
+    assert.deepEqual(await trag(), [{ izvor: "web", akter: "ana", radnja: "institucija_stvorena", fakultet: "fer" }]);
+
     const again = await post();
     assert.equal(again.status, 409);
     assert.equal((await again.json()).error, "vec_postoji");
+    assert.equal((await trag()).length, 1, "a refused request leaves no trail row");
 
     const list = await route.GET(new Request("http://localhost/api/admin/institutions", { headers }));
     assert.equal(list.status, 200);

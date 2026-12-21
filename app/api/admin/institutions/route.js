@@ -26,8 +26,8 @@ export async function GET(request) {
 }
 
 export async function POST(request) {
-  const denied = zabranjeno(request);
-  if (denied) return denied;
+  const admin = adminIzZahtjeva(request);
+  if (!admin) return json({ error: "nije_prijavljen" }, 401);
   if (!/^application\/json\s*(;|$)/i.test(request.headers.get("content-type") ?? "")) {
     return json({ error: "ocekuje_se_json" }, 415);
   }
@@ -46,7 +46,7 @@ export async function POST(request) {
   let institucija;
   try {
     const { fakultetId, aaiDomena, racuni, issuer } = ulaz;
-    institucija = await stvoriInstituciju({ fakultetId, aaiDomena, racuni, issuer });
+    institucija = await stvoriInstituciju({ fakultetId, aaiDomena, racuni, issuer }, { trag: { akter: admin.korisnickoIme } });
   } catch (err) {
     if (err instanceof InstitucijaGreska) return json({ error: err.kod, poruka: err.message }, STATUS[err.kod]);
     throw err;

@@ -237,6 +237,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const klijent = konfiguracija();
   const pool = dohvatiPool();
   try {
+    // The run is in admin.trag_radnji before any request is sent (ARH-S7).
+    const { zapisiTrag } = await import("../admin/trag.js");
+    await zapisiTrag({ izvor: "konzola", radnja: "podizanje_konzola" }, pool);
     const rezultati = await podigniInstance({ pool, klijent });
     for (const r of rezultati) console.log(`${r.slug ?? r.id}: ${r.stanje ?? "preskočeno"}${r.poruka ? ` (${r.poruka})` : ""}`);
     if (rezultati.some((r) => r.stanje !== "aktivna")) process.exitCode = 1;

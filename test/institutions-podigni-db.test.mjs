@@ -7,6 +7,7 @@ import { after, afterEach, before, beforeEach, test } from "node:test";
 import pg from "pg";
 
 import * as route from "../app/api/admin/institutions/route.js";
+import { primijeniMigracije as primijeniAdminMigracije } from "../admin/migrate.js";
 import { primijeniMigracije } from "../institutions/migrate.js";
 import { podigniInstance, podigniNakonStvaranja } from "../institutions/podigni.js";
 import { popisInstitucija, stvoriInstituciju } from "../institutions/stvori.js";
@@ -28,6 +29,8 @@ before(async () => {
   pool = new pg.Pool({ connectionString: DATABASE_URL, max: 4 });
   await pool.query("DROP SCHEMA IF EXISTS institutions CASCADE; DROP TABLE IF EXISTS public.institutions_migration");
   await primijeniMigracije(pool);
+  // Admin routes write admin.trag_radnji (ARH-S7).
+  await primijeniAdminMigracije(pool);
   lazni = await pokreniLazniInstitutionServer();
 });
 

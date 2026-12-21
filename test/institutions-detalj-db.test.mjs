@@ -7,6 +7,7 @@ import pg from "pg";
 
 import * as detaljRoute from "../app/api/admin/institutions/[id]/route.js";
 import * as ponoviRoute from "../app/api/admin/institutions/[id]/ponovi/route.js";
+import { primijeniMigracije as primijeniAdminMigracije } from "../admin/migrate.js";
 import { primijeniMigracije } from "../institutions/migrate.js";
 import { podigniInstance } from "../institutions/podigni.js";
 import { stvoriInstituciju } from "../institutions/stvori.js";
@@ -26,6 +27,8 @@ before(async () => {
   pool = new pg.Pool({ connectionString: DATABASE_URL, max: 6 });
   await pool.query("DROP SCHEMA IF EXISTS institutions CASCADE; DROP TABLE IF EXISTS public.institutions_migration");
   await primijeniMigracije(pool);
+  // Admin routes write admin.trag_radnji (ARH-S7).
+  await primijeniAdminMigracije(pool);
   lazni = await pokreniLazniInstitutionServer();
 });
 
@@ -98,10 +101,14 @@ test("ponovi turns u_izradi into aktivna and records a new attempt", async () =>
   assert.equal(institucija.pokusaji.zadnjaGreska, null);
   assert.ok(institucija.pokusaji.zadnji);
   assert.equal(lazni.zahtjevi.length, 2);
+  const trag = async () =>
+    (await pool.query("SELECT akter, radnja FROM admin.trag_radnji WHERE institution_id = $1", [id])).rows;
+  assert.deepEqual(await trag(), [{ akter: "ana", radnja: "podizanje_ponovljeno" }]);
 
   const opet = await ponovi(id);
   assert.equal(opet.status, 409);
   assert.deepEqual(await opet.json(), { error: "stanje_konacno", stanje: "aktivna" });
+  assert.equal((await trag()).length, 1, "a refused retry leaves no trail row");
   assert.equal(lazni.zahtjevi.length, 2, "aktivna: Institution_server is not called again");
 });
 

@@ -3,6 +3,10 @@
 // user name and a password; the answer to every failed attempt is the same
 // 401 prijava_neuspjesna, and the password hash is checked even when the name
 // does not exist. Attempts are limited per name and per IP.
+//
+// O1 (ARH-S7): this local password login is outside provisioning; the identity
+// of an operator moves to Institution_server (AAI + FIDO2). Kept until then,
+// see docs/arh-s7-trag-radnji.md.
 import { dohvatiPool } from "../institutions/db.js";
 import {
   KORISNICKO_IME,
@@ -15,6 +19,7 @@ import {
 import { procitajOgranicenTekst } from "../lib/ograniceno-tijelo.js";
 import { MAX_DULJINA, lazniHash, provjeriLozinku } from "./lozinka.js";
 import { OgranicenjePokusaja } from "./ogranicenje.js";
+import { zapisiTrag } from "./trag.js";
 
 export const MAX_TIJELO = 4 * 1024;
 const NO_STORE = { "Cache-Control": "no-store" };
@@ -50,6 +55,7 @@ export function napraviPrijavu({
   ogranicenje = zadanoOgranicenje,
   provjeri = provjeriLozinku,
   sad = Date.now,
+  zapisi = zapisiTrag,
 } = {}) {
   return async function POST(request) {
     if (!tajna()) return json({ greska: "prijava_nije_dostupna" }, 503);
@@ -84,12 +90,26 @@ export function napraviPrijavu({
     if (!ispravanOblik || hash === null || !tocna) return json({ greska: "prijava_neuspjesna" }, 401);
 
     pokusaj.otpusti();
+    // No session without its row in admin.trag_radnji: a failed write throws
+    // and the answer is 500 without a cookie.
+    await zapisi({ akter: ime, radnja: "prijava" });
     return json({ korisnickoIme: ime }, 200, { "Set-Cookie": kolacicPrijave(izdajToken(ime, sad())) });
   };
 }
 
-export function odjava() {
-  return new Response(null, { status: 204, headers: { ...NO_STORE, "Set-Cookie": kolacicOdjave() } });
+/** Logout always clears the cookie; the trail row of a signed-in admin is best effort. */
+export function napraviOdjavu({ zapisi = zapisiTrag } = {}) {
+  return async function POST(request) {
+    const admin = adminIzZahtjeva(request);
+    if (admin) {
+      try {
+        await zapisi({ akter: admin.korisnickoIme, radnja: "odjava" });
+      } catch (err) {
+        console.error("odjava: trag nije zapisan", err);
+      }
+    }
+    return new Response(null, { status: 204, headers: { ...NO_STORE, "Set-Cookie": kolacicOdjave() } });
+  };
 }
 
 export function ja(request) {

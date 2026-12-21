@@ -2,6 +2,9 @@
 // --zamijeni sets a new password for an existing one. The password is read
 // from stdin (without echo on a terminal) and never from the arguments, so it
 // does not land in shell history or the process list; nothing prints it.
+//
+// O1 (ARH-S7): operator accounts are outside provisioning and move to
+// Institution_server; see docs/arh-s7-trag-radnji.md.
 import { fileURLToPath } from "node:url";
 
 import { hashirajLozinku, MAX_DULJINA, MIN_DULJINA } from "./lozinka.js";
@@ -25,13 +28,21 @@ export async function stvoriAdmina({ korisnickoIme, lozinka, zamijeni = false },
   }
   if (lozinka.length > MAX_DULJINA) throw new AdminGreska("preduga_lozinka", `lozinka smije imati najviše ${MAX_DULJINA} znakova`);
   const hash = await hashirajLozinku(lozinka);
+  // One statement: the account change and its row in admin.trag_radnji
+  // (izvor konzola, nobody is signed in) are written together or not at all.
+  const promjena = zamijeni
+    ? `INSERT INTO admin.platform_admin (korisnicko_ime, lozinka_hash) VALUES ($1, $2)
+       ON CONFLICT (korisnicko_ime) DO UPDATE SET lozinka_hash = EXCLUDED.lozinka_hash
+       RETURNING (xmax = 0) AS novo`
+    : `INSERT INTO admin.platform_admin (korisnicko_ime, lozinka_hash) VALUES ($1, $2)
+       ON CONFLICT (korisnicko_ime) DO NOTHING RETURNING true AS novo`;
   const { rows } = await pool.query(
-    zamijeni
-      ? `INSERT INTO admin.platform_admin (korisnicko_ime, lozinka_hash) VALUES ($1, $2)
-         ON CONFLICT (korisnicko_ime) DO UPDATE SET lozinka_hash = EXCLUDED.lozinka_hash
-         RETURNING (xmax = 0) AS novo`
-      : `INSERT INTO admin.platform_admin (korisnicko_ime, lozinka_hash) VALUES ($1, $2)
-         ON CONFLICT (korisnicko_ime) DO NOTHING RETURNING true AS novo`,
+    `WITH a AS (${promjena}),
+     t AS (INSERT INTO admin.trag_radnji (izvor, radnja, pojedinosti)
+           SELECT 'konzola', CASE WHEN a.novo THEN 'admin_stvoren' ELSE 'admin_lozinka_zamijenjena' END,
+                  jsonb_build_object('korisnickoIme', $1::text)
+           FROM a)
+     SELECT novo FROM a`,
     [ime, hash],
   );
   if (rows.length === 0) throw new AdminGreska("vec_postoji", `admin ${ime} već postoji (nova lozinka: --zamijeni)`);

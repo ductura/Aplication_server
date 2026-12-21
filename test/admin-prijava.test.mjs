@@ -5,7 +5,7 @@ import { before, beforeEach, test } from "node:test";
 
 import { hashirajLozinku, provjeriLozinku } from "../admin/lozinka.js";
 import { OgranicenjePokusaja } from "../admin/ogranicenje.js";
-import { ipIzZahtjeva, napraviPrijavu, normalizirajIme } from "../admin/prijava.js";
+import { ipIzZahtjeva, napraviOdjavu, napraviPrijavu, normalizirajIme } from "../admin/prijava.js";
 import * as jaRoute from "../app/api/admin/ja/route.js";
 import * as odjavaRoute from "../app/api/admin/odjava/route.js";
 import * as prijavaRoute from "../app/api/admin/prijava/route.js";
@@ -29,10 +29,13 @@ beforeEach(() => {
   ogranicenje = new OgranicenjePokusaja();
   sad = NOW;
   pozivi = { nadji: [], provjeri: 0 };
+  trag = [];
 });
 
-const prijava = () =>
+let trag;
+const prijava = ({ zapisi = async (z) => trag.push(z) } = {}) =>
   napraviPrijavu({
+    zapisi,
     nadjiHash: async (ime) => {
       pozivi.nadji.push(ime);
       return ime === "ana" ? hashAne : null;
@@ -250,10 +253,56 @@ test("GET /api/admin/ja: the admin of the cookie, else 401", async () => {
 });
 
 test("POST /api/admin/odjava: 204 and the cookie is cleared", async () => {
-  const res = odjavaRoute.POST(new Request("http://localhost/api/admin/odjava", { method: "POST" }));
+  const res = await odjavaRoute.POST(new Request("http://localhost/api/admin/odjava", { method: "POST" }));
   assert.equal(res.status, 204);
   assert.equal(res.headers.get("set-cookie"), "ductura_admin=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/");
   assert.equal(res.headers.get("cache-control"), "no-store");
+});
+
+test("login: a success leaves one trail row; a failure leaves none; no row means no session", async () => {
+  const zahtjev = (body, ip) =>
+    new Request(URL, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": ip },
+      body: JSON.stringify(body),
+    });
+  const ok = await posalji({ korisnickoIme: " Ana ", lozinka: LOZINKA });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(trag, [{ akter: "ana", radnja: "prijava" }]);
+  assert.ok(!JSON.stringify(trag).includes(LOZINKA));
+
+  await neuspjesna(await posalji({ korisnickoIme: "ana", lozinka: `${LOZINKA}x` }, { ip: "10.0.0.2" }));
+  assert.equal(trag.length, 1);
+
+  const bezTraga = prijava({
+    zapisi: async () => {
+      throw new Error("trag nedostupan");
+    },
+  });
+  await assert.rejects(bezTraga(zahtjev({ korisnickoIme: "ana", lozinka: LOZINKA }, "10.0.0.3")), /trag nedostupan/);
+});
+
+test("logout: a signed-in admin leaves a trail row; the cookie is cleared even when the row fails", async () => {
+  const zapisano = [];
+  const sCookie = (cookie) => new Request("http://localhost/api/admin/odjava", { method: "POST", headers: cookie ? { cookie } : {} });
+  let res = await napraviOdjavu({ zapisi: async (z) => zapisano.push(z) })(sCookie(`ductura_admin=${izdajToken("ana")}`));
+  assert.equal(res.status, 204);
+  assert.deepEqual(zapisano, [{ akter: "ana", radnja: "odjava" }]);
+  res = await napraviOdjavu({ zapisi: async () => assert.fail("no admin, no row") })(sCookie());
+  assert.equal(res.status, 204);
+  const greska = console.error;
+  console.error = () => {};
+  try {
+    res = await napraviOdjavu({
+      zapisi: async () => {
+        throw new Error("trag nedostupan");
+      },
+    })(sCookie(`ductura_admin=${izdajToken("ana")}`));
+  } finally {
+    console.error = greska;
+  }
+  assert.equal(res.status, 204);
+  assert.match(res.headers.get("set-cookie"), /^ductura_admin=; Max-Age=0;/);
 });
 
 test("routes: other methods are 405 with Allow, OPTIONS is 204", async () => {

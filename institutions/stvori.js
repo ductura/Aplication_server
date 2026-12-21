@@ -1,5 +1,6 @@
 // stvoriInstituciju: one faculty becomes one institution, with its accounts
 // and the request for its instance on Institution_server, in one transaction.
+import { zapisiTrag } from "../admin/trag.js";
 import { dohvatiPool } from "./db.js";
 import { nadjiFakultet } from "./fakulteti.js";
 
@@ -63,9 +64,11 @@ function provjeriRacune(racuni) {
 
 /**
  * @param {{fakultetId: string, aaiDomena: string, racuni: Record<string, number>, issuer?: string}} ulaz
- * @param {{pool?: import("pg").Pool}} [opcije]
+ * @param {{pool?: import("pg").Pool, trag?: {akter: string}}} [opcije] with
+ *   `trag`, the row in admin.trag_radnji is written in the same transaction,
+ *   so the institution exists only together with its trail.
  */
-export async function stvoriInstituciju(ulaz, { pool } = {}) {
+export async function stvoriInstituciju(ulaz, { pool, trag } = {}) {
   if (ulaz === null || typeof ulaz !== "object") throw neispravno("ulaz mora biti objekt");
   const fakultet = nadjiFakultet(ulaz.fakultetId);
   if (!fakultet) throw new InstitucijaGreska("nepoznat_fakultet", "fakultetId nije na popisu fakulteta");
@@ -121,6 +124,12 @@ export async function stvoriInstituciju(ulaz, { pool } = {}) {
        VALUES ($1, $2) RETURNING state, requested_at`,
       [inst.id, payload],
     );
+    if (trag) {
+      await zapisiTrag(
+        { akter: trag.akter, radnja: "institucija_stvorena", institutionId: inst.id, pojedinosti: { fakultetId: fakultet.id, racuni } },
+        client,
+      );
+    }
     await client.query("COMMIT");
     return {
       id: inst.id,
