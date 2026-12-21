@@ -14,6 +14,7 @@ import {
   izdajToken,
   kolacicOdjave,
   kolacicPrijave,
+  prijavaIzSrv,
   tajna,
 } from "../lib/admin-sesija.js";
 import { procitajOgranicenTekst } from "../lib/ograniceno-tijelo.js";
@@ -58,6 +59,8 @@ export function napraviPrijavu({
   zapisi = zapisiTrag,
 } = {}) {
   return async function POST(request) {
+    // With the login from Institution_server on, the local password login is off.
+    if (prijavaIzSrv()) return json({ greska: "nije_dostupno" }, 404);
     if (!tajna()) return json({ greska: "prijava_nije_dostupna" }, 503);
     if (!/^application\/json\s*(;|$)/i.test(request.headers.get("content-type") ?? "")) {
       return json({ greska: "ocekuje_se_json" }, 415);

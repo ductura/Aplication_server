@@ -57,6 +57,10 @@ const tragKonzole = async () =>
 
 test("trag_radnji is append-only: UPDATE, DELETE and TRUNCATE are refused", async () => {
   await pool.query("INSERT INTO admin.trag_radnji (izvor, akter, radnja) VALUES ('web', 'ana', 'prijava')");
+  // An operator from Institution_server is named by its account id (ARH-S7b).
+  await pool.query(
+    "INSERT INTO admin.trag_radnji (izvor, akter, radnja) VALUES ('web', '5b0c1d2e-3f40-4a5b-8c6d-7e8f90a1b2c3', 'prijava')",
+  );
   for (const sql of [
     "UPDATE admin.trag_radnji SET akter = 'ivo'",
     "DELETE FROM admin.trag_radnji",

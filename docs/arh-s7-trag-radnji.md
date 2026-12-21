@@ -35,3 +35,21 @@ Radnja koja nešto mijenja ne događa se ako se red traga ne može upisati. Jedi
 3. `institutions.bind_account`: ukloniti novom migracijom kad SRV preuzme vezanje osobe uz račun.
 4. Konzolne radnje bilježe se bez imena osobe; nakon selidbe identiteta i one trebaju aktera.
 5. Čitanja (`GET`) se ne bilježe; odlučiti trebaju li.
+
+## ARH-S7b: prijava iz Institution_servera
+
+Odluka 21. 12. 2026.: jednokratni kod uz razmjenu između servisa. Instance podiže samo operater; admin aplikacije ne smije u APS. APS ne čuva lozinke. Do prijelaza APS radi samo na internoj mreži.
+
+Zastavica `DUCTURA_ADMIN_PRIJAVA_SRV=1` (zadano isključena). Kad je uključena, lokalna prijava i sesije v1 ne vrijede; kad je isključena, ponašanje je isto kao prije.
+
+| Korak | Tko | Što |
+| --- | --- | --- |
+| 1 | APS `GET /api/admin/prijava/srv` | novi `state` (32 bajta, base64url) u kolačiću `ductura_admin_srv_state` (5 min, SameSite=Lax, samo ta putanja); `303` na `{INSTITUTION_SERVER_PUBLIC_URL}/api/v1/operator/aps-prijava?state=…` |
+| 2 | SRV (ARH-S7c) | živa sesija, operater, svjež FIDO2, dopuštena mreža; jednokratni kod od 32 bajta, 60 s, vezan uz `state`; preusmjerenje na adresu APS-a iz okoline SRV-a |
+| 3 | APS `GET /api/admin/prijava/srv/povratak?code=…&state=…` | `state` mora biti jednak kolačiću (inače `400` bez poziva SRV-a) |
+| 4 | APS → SRV `POST {INSTITUTION_SERVER_URL}/internal/v1/operator-prijava/iskoristi` | `Authorization: Bearer DUCTURA_APS_PRIJAVA_TOKEN`, tijelo `{code, state}`; odgovor `200 {subjekt, uloga, fido2PotvrdenoU, istjece}` |
+| 5 | APS | `uloga` mora biti `operator` (inače `403`), potvrda FIDO2 ne starija od 15 min, `istjece` u budućnosti; red `prijava` u tragu (akter je `subjekt`), pa sesija v2 do `min(istjece, 15 min)` i `303` na `/` |
+
+Odgovori SRV-a pri razmjeni: `400`, `404`, `409` i `410` znače da kod ne vrijedi (APS vraća `401`); `401` i `403` znače da SRV odbija token APS-a (`503`); sve drugo ili neispravno tijelo daje `503`, odnosno `502`. Odgovor je ograničen na 4 KB i ne smije imati druga polja.
+
+Spaja se nakon #23 (trag), PR-a za ovisnosti (#24) i SRV PR-a ARH-S7c. Kad SRV ugovor potvrdi rute, uskladiti konstante `POCETAK_PUTANJA` i `RAZMJENA_PUTANJA` u `admin/prijava-srv.js`. Nakon prijelaza uklanjaju se `admin.platform_admin`, `pnpm admin:stvori`, `/api/admin/prijava` i sesije v1.
