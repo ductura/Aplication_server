@@ -208,7 +208,11 @@ test("return: without the matching cookie it is 400, and the code is spent with 
       })(povratakZahtjev(`code=${KOD}&state=${STATE}`, kolacic));
       assert.equal(res.status, 400, String(kolacic));
       assert.deepEqual(await res.json(), { greska: "neispravan_povratak" });
-      assert.deepEqual(pozivi, [{ code: KOD, state: STATE }], "the code is spent once");
+      assert.equal(pozivi.length, 1, "the code is spent once");
+      assert.deepEqual(Object.keys(pozivi[0]).sort(), ["code", "state"]);
+      assert.equal(pozivi[0].code, KOD);
+      assert.match(pozivi[0].state, /^[A-Za-z0-9_-]{43}$/);
+      assert.notEqual(pozivi[0].state, STATE, "Institution_server must record a refusal, not a sign-in");
       assert.deepEqual(dnevnik.mock.calls.map((c) => c.arguments), [['{"event":"admin_prijava_srv","razlog":"state"}']]);
       dnevnik.mock.resetCalls();
       assert.equal(res.headers.getSetCookie().length, 1, "no session");
@@ -255,6 +259,20 @@ test("attempts are limited per client address, and only Aplication_front may nam
   assert.equal(odbijen.status, 429);
   assert.equal(odbijen.headers.get("set-cookie"), null);
   assert.equal(start(pocetakZahtjev(odFronta("203.0.113.8"))).status, 303);
+});
+
+test("a front without a source of the client address is reported once per process, without the request", async (t) => {
+  const { napraviPocetak: svjezi } = await import(`../admin/prijava-srv.js?svjezi=${Date.now()}`);
+  const upozorenja = t.mock.method(console, "warn", () => {});
+  const start = svjezi({ konfiguriraj: () => KONFIG });
+  start(pocetakZahtjev());
+  start(pocetakZahtjev(odFronta("203.0.113.7")));
+  assert.equal(upozorenja.mock.callCount(), 0);
+  start(pocetakZahtjev({ "x-ductura-front-token": KONFIG.frontToken }));
+  start(pocetakZahtjev({ "x-ductura-front-token": KONFIG.frontToken }));
+  assert.deepEqual(upozorenja.mock.calls.map((c) => c.arguments), [
+    ['{"event":"admin_prijava_srv","upozorenje":"front_bez_izvora_adrese"}'],
+  ]);
 });
 
 test("a successful login gives its attempt back", async () => {

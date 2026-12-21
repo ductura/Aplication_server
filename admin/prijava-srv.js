@@ -23,7 +23,7 @@
 // Institution_server (ARH-S7c, Institution_server #1868 and #1872).
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 
-import { klijentIzZahtjeva } from "../lib/adresa-klijenta.js";
+import { BEZ_ADRESE, klijentIzZahtjeva } from "../lib/adresa-klijenta.js";
 import {
   SRV_SUBJEKT,
   izdajSrvToken,
@@ -136,6 +136,17 @@ const ogranicenjePovratka = new OgranicenjePokusaja({ najvise: 10 });
 const previse = (retryAfterS, kolacici = []) =>
   json({ greska: "previse_pokusaja" }, 429, kolacici, { "Retry-After": String(retryAfterS) });
 
+let bezAdreseJavljeno = false;
+/** The client's key; one warning per process when the front passes on no address. */
+function kljucKlijenta(request, frontToken) {
+  const kljuc = klijentIzZahtjeva(request, frontToken);
+  if (kljuc === BEZ_ADRESE && !bezAdreseJavljeno) {
+    bezAdreseJavljeno = true;
+    console.warn(JSON.stringify({ event: "admin_prijava_srv", upozorenje: "front_bez_izvora_adrese" }));
+  }
+  return kljuc;
+}
+
 /** GET /api/admin/prijava/srv */
 export function napraviPocetak({
   konfiguriraj = srvKonfiguracija,
@@ -146,7 +157,7 @@ export function napraviPocetak({
   return function GET(request) {
     const { odbij, konfiguracija } = predUvjeti(konfiguriraj);
     if (odbij) return odbij;
-    const pokusaj = ogranicenje.zauzmi([klijentIzZahtjeva(request, konfiguracija.frontToken)], sad());
+    const pokusaj = ogranicenje.zauzmi([kljucKlijenta(request, konfiguracija.frontToken)], sad());
     if (!pokusaj.dopusteno) return previse(pokusaj.retryAfterS);
     const tajnaStatea = slucajno().toString("base64url");
     const headers = new Headers(NO_STORE);
@@ -237,14 +248,17 @@ export function napraviPovratak({
     const ispravanUpit = code.length === 1 && state.length === 1 && SLUCAJNO.test(code[0]) && SLUCAJNO.test(state[0]);
     // A malformed address reaches nobody, so it is no attempt.
     if (!ispravanUpit) return json({ greska: "neispravan_povratak" }, 400, [obrisi]);
-    const pokusaj = ogranicenje.zauzmi([klijentIzZahtjeva(request, konfiguracija.frontToken)], sad());
+    const pokusaj = ogranicenje.zauzmi([kljucKlijenta(request, konfiguracija.frontToken)], sad());
     if (!pokusaj.dopusteno) return previse(pokusaj.retryAfterS, [obrisi]);
     const istiPreglednik = kolacic.length === 1 && SLUCAJNO.test(kolacic[0]) && isti(state[0], stateIzTajne(kolacic[0]));
     if (!istiPreglednik) {
       // The code came to a browser that did not start this login. It is spent at
       // Institution_server, so nobody can use it later; the answer is discarded.
+      // It goes with another valid state, so that Institution_server records a
+      // refusal and not a sign-in that never happened here.
       console.error(JSON.stringify({ event: "admin_prijava_srv", razlog: "state" }));
-      await iskoristi({ code: code[0], state: state[0] }, konfiguracija, { sad }).catch(() => {});
+      const drugiState = stateIzTajne(randomBytes(32).toString("base64url"));
+      await iskoristi({ code: code[0], state: drugiState }, konfiguracija, { sad }).catch(() => {});
       return json({ greska: "neispravan_povratak" }, 400, [obrisi]);
     }
 
