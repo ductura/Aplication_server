@@ -161,6 +161,8 @@ test("production: the state cookie is __Host-, Secure, on Path=/ and is read onl
 test("return: a malformed address is 400 before Institution_server is asked", async () => {
   const povratak = napraviPovratak({
     konfiguriraj: () => KONFIG,
+    // Fewer attempts than requests below: a malformed address is no attempt.
+    ogranicenje: new OgranicenjePokusaja({ najvise: 1 }),
     iskoristi: () => assert.fail("Institution_server reached"),
     zapisi: () => assert.fail("trail written"),
   });
@@ -179,7 +181,8 @@ test("return: a malformed address is 400 before Institution_server is asked", as
   }
 });
 
-test("return: without the matching cookie it is 400, and the code is spent with its answer discarded", async () => {
+test("return: without the matching cookie it is 400, and the code is spent with its answer discarded", async (t) => {
+  const dnevnik = t.mock.method(console, "error", () => {});
   for (const kolacic of [
     undefined,
     `${STATE_KOLACIC}=${"x".repeat(43)}`,
@@ -205,7 +208,13 @@ test("return: without the matching cookie it is 400, and the code is spent with 
       })(povratakZahtjev(`code=${KOD}&state=${STATE}`, kolacic));
       assert.equal(res.status, 400, String(kolacic));
       assert.deepEqual(await res.json(), { greska: "neispravan_povratak" });
-      assert.deepEqual(pozivi, [{ code: KOD, state: STATE }], "the code is spent once");
+      assert.equal(pozivi.length, 1, "the code is spent once");
+      assert.deepEqual(Object.keys(pozivi[0]).sort(), ["code", "state"]);
+      assert.equal(pozivi[0].code, KOD);
+      assert.match(pozivi[0].state, /^[A-Za-z0-9_-]{43}$/);
+      assert.notEqual(pozivi[0].state, STATE, "Institution_server must record a refusal, not a sign-in");
+      assert.deepEqual(dnevnik.mock.calls.map((c) => c.arguments), [['{"event":"admin_prijava_srv","razlog":"state"}']]);
+      dnevnik.mock.resetCalls();
       assert.equal(res.headers.getSetCookie().length, 1, "no session");
       assert.match(res.headers.get("set-cookie"), new RegExp(`^${STATE_KOLACIC}=; Max-Age=0;`));
     }
@@ -239,7 +248,9 @@ test("attempts are limited per client address, and only Aplication_front may nam
   assert.equal((await vrati({ "x-forwarded-for": "198.51.100.1" })).status, 401);
   assert.equal((await vrati(odFronta("198.51.100.2", "g".repeat(40)))).status, 401);
   assert.equal((await vrati(odFronta("198.51.100.3", ""))).status, 429);
-  assert.equal((await vrati(odFronta("nije adresa"))).status, 429, "a malformed address is not a key of its own");
+  assert.equal((await vrati(odFronta("nije adresa"))).status, 401, "the front without an address: a key apart from unvouched callers");
+  assert.equal((await vrati({ "x-ductura-front-token": KONFIG.frontToken })).status, 401);
+  assert.equal((await vrati(odFronta("ni ovo"))).status, 429, "a malformed address is not a key of its own");
   assert.equal((await vrati(odFronta("203.0.113.9"))).status, 401, "vouched clients are not affected");
 
   const start = napraviPocetak({ konfiguriraj: () => KONFIG, sad: () => NOW, ogranicenje: new OgranicenjePokusaja({ najvise: 1 }) });
@@ -248,6 +259,20 @@ test("attempts are limited per client address, and only Aplication_front may nam
   assert.equal(odbijen.status, 429);
   assert.equal(odbijen.headers.get("set-cookie"), null);
   assert.equal(start(pocetakZahtjev(odFronta("203.0.113.8"))).status, 303);
+});
+
+test("a front without a source of the client address is reported once per process, without the request", async (t) => {
+  const { napraviPocetak: svjezi } = await import(`../admin/prijava-srv.js?svjezi=${Date.now()}`);
+  const upozorenja = t.mock.method(console, "warn", () => {});
+  const start = svjezi({ konfiguriraj: () => KONFIG });
+  start(pocetakZahtjev());
+  start(pocetakZahtjev(odFronta("203.0.113.7")));
+  assert.equal(upozorenja.mock.callCount(), 0);
+  start(pocetakZahtjev({ "x-ductura-front-token": KONFIG.frontToken }));
+  start(pocetakZahtjev({ "x-ductura-front-token": KONFIG.frontToken }));
+  assert.deepEqual(upozorenja.mock.calls.map((c) => c.arguments), [
+    ['{"event":"admin_prijava_srv","upozorenje":"front_bez_izvora_adrese"}'],
+  ]);
 });
 
 test("a successful login gives its attempt back", async () => {
@@ -358,7 +383,11 @@ test("return: no trail row means no session; refusals map to closed answers with
       iskoristi: async () => ({ subjekt: SUBJEKT, istjeceMs: NOW + 30_000 }),
       zapisi: () => assert.fail("trail written"),
     })(zahtjev());
-    assert.equal(kratko.status, 401, "a session of under a minute is not issued");
+    assert.equal(kratko.status, 409, "a session of under a minute is not issued");
+    const tijelo = await kratko.json();
+    assert.equal(tijelo.greska, "potvrda_istjece");
+    assert.match(tijelo.poruka, /Potvrdi ponovno ključem/);
+    assert.equal(kratko.headers.getSetCookie().length, 1, "only the state cookie is cleared");
   } finally {
     console.error = greska;
   }
