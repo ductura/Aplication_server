@@ -9,8 +9,9 @@
 //      fresh FIDO2 confirmation, then sends the browser back to
 //      /api/admin/prijava/srv/povratak?code=...&state=...
 //   3. The code is redeemed once, server to server, at RAZMJENA_PUTANJA with
-//      DUCTURA_OPERATOR_EXCHANGE_TOKEN; the answer names the operator's
-//      account id. Any answer but 200 is a refusal.
+//      DUCTURA_OPERATOR_EXCHANGE_TOKEN (the same name and value as on
+//      Institution_server); the answer names the operator's account id. Any
+//      answer but 200 is a refusal.
 //   4. This server writes the trail row and issues its own short session.
 // No password is involved here. Paths, body and answers follow the contract of
 // Institution_server (ARH-S7c, Institution_server #1868 and #1872).
@@ -119,7 +120,7 @@ export function napraviPocetak({ konfiguriraj = srvKonfiguracija, slucajno = () 
 
 /**
  * The redeemed identity, or the closed reason it was refused.
- * @returns {Promise<{subjekt: string, istjeceMs: number} | {odbijeno: "kod" | "uloga" | "odgovor" | "nedostupno"}>}
+ * @returns {Promise<{subjekt: string, istjeceMs: number} | {odbijeno: "kod" | "uloga" | "odgovor" | "token" | "nedostupno"}>}
  */
 export async function iskoristiKod({ code, state }, { interniUrl, token }, { dohvati = fetch, sad = Date.now } = {}) {
   let res;
@@ -128,7 +129,7 @@ export async function iskoristiKod({ code, state }, { interniUrl, token }, { doh
     res = await dohvati(`${interniUrl}${RAZMJENA_PUTANJA}`, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify({ kod: code, state }),
+      body: JSON.stringify({ code, state }),
       redirect: "error",
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
@@ -136,11 +137,13 @@ export async function iskoristiKod({ code, state }, { interniUrl, token }, { doh
   } catch {
     return { odbijeno: "nedostupno" };
   }
-  // Institution_server answers 401 alike for a bad token and for an unknown,
-  // used or expired code, another state or a revoked operator; 400 means this
-  // side sent a malformed body, 404 that the exchange is not configured there.
+  // 410: unknown, used or expired code, another state or a revoked operator.
+  // 401: Institution_server refuses this server's token (configuration).
+  // 400: this side sent a malformed body. 404: the exchange is not configured
+  // there. Anything else but 200 is a refusal too.
   const s = res.status;
-  if (s === 401) return { odbijeno: "kod" };
+  if (s === 410) return { odbijeno: "kod" };
+  if (s === 401) return { odbijeno: "token" };
   if (s === 400) return { odbijeno: "odgovor" };
   if (s !== 200) return { odbijeno: "nedostupno" };
   let o;
@@ -166,11 +169,12 @@ export async function iskoristiKod({ code, state }, { interniUrl, token }, { doh
   return { subjekt, istjeceMs };
 }
 
-const STATUS = { kod: 401, uloga: 403, odgovor: 502, nedostupno: 503 };
+const STATUS = { kod: 401, uloga: 403, odgovor: 502, token: 503, nedostupno: 503 };
 const GRESKA = {
-  kod: "prijava_neuspjesna",
+  kod: "prijava_istekla",
   uloga: "nije_operater",
   odgovor: "prijava_nije_dostupna",
+  token: "prijava_nije_dostupna",
   nedostupno: "prijava_nije_dostupna",
 };
 
@@ -199,7 +203,9 @@ export function napraviPovratak({
     const r = await iskoristi({ code: code[0], state: state[0] }, konfiguracija, { sad });
     if (r.odbijeno) {
       if (r.odbijeno !== "kod") console.error(JSON.stringify({ event: "admin_prijava_srv", razlog: r.odbijeno }));
-      return json({ greska: GRESKA[r.odbijeno] }, STATUS[r.odbijeno], [obrisi]);
+      const tijelo = { greska: GRESKA[r.odbijeno] };
+      if (r.odbijeno === "kod") tijelo.poruka = "Prijava je istekla, pokušaj ponovno.";
+      return json(tijelo, STATUS[r.odbijeno], [obrisi]);
     }
     let sesija;
     try {

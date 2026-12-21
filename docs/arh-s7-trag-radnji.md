@@ -47,9 +47,11 @@ Zastavica `DUCTURA_ADMIN_PRIJAVA_SRV=1` (zadano isključena). Kad je uključena,
 | 1 | APS `GET /api/admin/prijava/srv` | novi `state` (32 bajta, base64url) u kolačiću `ductura_admin_srv_state` (5 min, SameSite=Lax, samo ta putanja); `303` na `{INSTITUTION_SERVER_PUBLIC_URL}/api/v1/ops/aps-prijava?state=…` |
 | 2 | SRV (ARH-S7c, Institution_server #1868 i #1872) | živa sesija, operater, svjež FIDO2, dopuštena mreža; jednokratni kod (43 znaka, najviše 60 s), vezan uz `state`; `303` na `DUCTURA_APS_OPERATOR_LOGIN_URL?code=…&state=…` iz okoline SRV-a |
 | 3 | APS `GET /api/admin/prijava/srv/povratak?code=…&state=…` | `state` mora biti jednak kolačiću (inače `400` bez poziva SRV-a) |
-| 4 | APS → SRV `POST {INSTITUTION_SERVER_URL}/internal/v1/operator-prijava/iskoristi` | `Authorization: Bearer DUCTURA_OPERATOR_EXCHANGE_TOKEN`, tijelo `{kod, state}` (najviše 1024 B); odgovor `200 {subjekt, uloga, fido2PotvrdenoU, istjece}` |
+| 4 | APS → SRV `POST {INSTITUTION_SERVER_URL}/internal/v1/operator-prijava/iskoristi` | `Authorization: Bearer DUCTURA_OPERATOR_EXCHANGE_TOKEN`, tijelo `{code, state}` (najviše 1024 B); odgovor `200 {subjekt, uloga, fido2PotvrdenoU, istjece}` |
 | 5 | APS | `uloga` mora biti `operator` (inače `403`), potvrda FIDO2 ne starija od 15 min, `istjece` u budućnosti; red `prijava` u tragu (akter je `subjekt`), pa sesija v2 do `min(istjece, 15 min)` i `303` na `/` |
 
-Odgovori SRV-a pri razmjeni: svaki odgovor osim `200` je odbijanje. `401` (prazno tijelo) SRV vraća jednako za krivi token, nepoznat, iskorišten ili istekao kod, drugi `state` i opozvanog operatera, pa APS vraća `401`. `400` znači da je APS poslao neispravno tijelo (`502`). `404` (razmjena nije podešena na SRV-u), `503` i sve ostalo daju `503`. Odgovor je ograničen na 4 KB i ne smije imati druga polja.
+Odgovori SRV-a pri razmjeni: svaki odgovor osim `200` je odbijanje. `410` znači da je kod nepoznat, iskorišten ili istekao, da je `state` drugi ili da je operater opozvan; APS vraća `401 {"greska":"prijava_istekla","poruka":"Prijava je istekla, pokušaj ponovno."}`. `401` znači da SRV odbija token APS-a (greška podešavanja, `503`). `400` znači da je APS poslao neispravno tijelo (`502`). `404` (razmjena nije podešena na SRV-u), `503` i sve ostalo daju `503`. Odgovor je ograničen na 4 KB i ne smije imati druga polja. SRV provodi pravilo da FIDO2 potvrda nije starija od 15 minuta, a APS ga provjerava još jednom.
+
+Token: `DUCTURA_OPERATOR_EXCHANGE_TOKEN` ima isto ime i istu vrijednost na APS-u i na SRV-u.
 
 Spaja se nakon #23 (trag), PR-a za ovisnosti (#24) i SRV PR-a ARH-S7c. Rute i oblik su usklađeni s ugovorom SRV-a (ARH-S7c). Nakon prijelaza uklanjaju se `admin.platform_admin`, `pnpm admin:stvori`, `/api/admin/prijava` i sesije v1.

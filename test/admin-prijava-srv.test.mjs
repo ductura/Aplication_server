@@ -183,9 +183,10 @@ test("return: no trail row means no session; refusals map to closed answers with
   console.error = () => {};
   try {
     for (const [odbijeno, status, kod] of [
-      ["kod", 401, "prijava_neuspjesna"],
+      ["kod", 401, "prijava_istekla"],
       ["uloga", 403, "nije_operater"],
       ["odgovor", 502, "prijava_nije_dostupna"],
+      ["token", 503, "prijava_nije_dostupna"],
       ["nedostupno", 503, "prijava_nije_dostupna"],
     ]) {
       const res = await napraviPovratak({
@@ -194,7 +195,8 @@ test("return: no trail row means no session; refusals map to closed answers with
         zapisi: () => assert.fail("trail written"),
       })(zahtjev());
       assert.equal(res.status, status, odbijeno);
-      assert.deepEqual(await res.json(), { greska: kod });
+      const poruka = odbijeno === "kod" ? { poruka: "Prijava je istekla, pokušaj ponovno." } : {};
+      assert.deepEqual(await res.json(), { greska: kod, ...poruka });
       assert.equal(res.headers.getSetCookie().length, 1, "only the state cookie is cleared");
     }
     const kratko = await napraviPovratak({
@@ -227,16 +229,17 @@ test("exchange: one POST with the login token; the answer is checked field by fi
   assert.equal(opcije.redirect, "error");
   assert.equal(opcije.headers.authorization, `Bearer ${KONFIG.token}`);
   assert.equal(opcije.headers["content-type"], "application/json");
-  assert.deepEqual(JSON.parse(opcije.body), { kod: KOD, state: STATE });
+  assert.deepEqual(JSON.parse(opcije.body), { code: KOD, state: STATE });
   assert.ok(opcije.body.length <= 1024, "the contract caps the body at 1024 B");
 
   const ocekivano = [
-    [dohvati(401, ""), "kod"],
+    [dohvati(410, {}), "kod"],
+    [dohvati(401, ""), "token"],
     [dohvati(400, { greska: "neispravan_unos" }), "odgovor"],
     [dohvati(404, {}), "nedostupno"],
     [dohvati(503, {}), "nedostupno"],
     [dohvati(403, {}), "nedostupno"],
-    [dohvati(410, {}), "nedostupno"],
+    [dohvati(409, {}), "nedostupno"],
     [dohvati(201, odgovorSrv()), "nedostupno"],
     [dohvati(500, {}), "nedostupno"],
     [dohvati(302, {}), "nedostupno"],
