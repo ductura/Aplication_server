@@ -5,28 +5,35 @@ import { before, beforeEach, test } from "node:test";
 
 import { hashirajLozinku, provjeriLozinku } from "../admin/lozinka.js";
 import { OgranicenjePokusaja } from "../admin/ogranicenje.js";
-import { ipIzZahtjeva, napraviOdjavu, napraviPrijavu, normalizirajIme } from "../admin/prijava.js";
+import { napraviOdjavu, napraviPrijavu, normalizirajIme } from "../admin/prijava.js";
 import * as jaRoute from "../app/api/admin/ja/route.js";
 import * as odjavaRoute from "../app/api/admin/odjava/route.js";
 import * as prijavaRoute from "../app/api/admin/prijava/route.js";
+import { BEZ_DOKAZA, klijentIzZahtjeva } from "../lib/adresa-klijenta.js";
 import { izdajToken, provjeriToken, TRAJANJE_S } from "../lib/admin-sesija.js";
 
 const URL = "http://localhost/api/admin/prijava";
 const LOZINKA = "Dugacka-lozinka-za-test-1";
+const FRONT_TOKEN = "f".repeat(40);
+// As Aplication_front sends it: the address with the shared token.
+const odFronta = (ip) => ({ "x-ductura-klijent": ip, "x-ductura-front-token": FRONT_TOKEN });
 const NOW = Date.UTC(2026, 10, 18, 12, 0, 0);
 let hashAne;
 
 before(async () => {
   process.env.DUCTURA_ADMIN_TOKEN_SECRET = "p".repeat(48);
+  process.env.DUCTURA_ADMIN_FRONT_TOKEN = FRONT_TOKEN;
   delete process.env.NODE_ENV;
   hashAne = await hashirajLozinku(LOZINKA, { memory: 1024, passes: 1, parallelism: 1, tagLength: 32 });
 });
 
 let ogranicenje;
+let zajednicko;
 let sad;
 let pozivi;
 beforeEach(() => {
   ogranicenje = new OgranicenjePokusaja();
+  zajednicko = new OgranicenjePokusaja({ najvise: 8 });
   sad = NOW;
   pozivi = { nadji: [], provjeri: 0 };
   trag = [];
@@ -45,6 +52,7 @@ const prijava = ({ zapisi = async (z) => trag.push(z) } = {}) =>
       return provjeriLozinku(lozinka, hash);
     },
     ogranicenje,
+    zajednicko,
     sad: () => sad,
   });
 
@@ -52,7 +60,7 @@ const posalji = (body, { ip = "10.0.0.1", headers = {}, raw = false } = {}) =>
   prijava()(
     new Request(URL, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-forwarded-for": ip, ...headers },
+      headers: { "content-type": "application/json", ...(ip === null ? {} : odFronta(ip)), ...headers },
       body: raw ? body : JSON.stringify(body),
     }),
   );
@@ -189,7 +197,7 @@ test("rate limit per name: 5 failures in 15 min, then 429 with Retry-After, even
   assert.equal(res.status, 200);
 });
 
-test("rate limit per IP: 5 attempts over any names, then 429", async () => {
+test("rate limit per client address: 5 attempts over any names, then 429", async () => {
   for (const ime of ["a01", "a02", "a03", "a04"]) {
     await neuspjesna(await posalji({ korisnickoIme: ime, lozinka: "kriva" }, { ip: "203.0.113.9" }));
   }
@@ -197,9 +205,43 @@ test("rate limit per IP: 5 attempts over any names, then 429", async () => {
   const res = await posalji({ korisnickoIme: "ana", lozinka: LOZINKA }, { ip: "203.0.113.9" });
   assert.equal(res.status, 429);
   assert.equal(res.headers.get("retry-after"), String(15 * 60));
-  // The IP is the last X-Forwarded-For entry, the one the nearest proxy added.
-  const res2 = await posalji({ korisnickoIme: "ana", lozinka: LOZINKA }, { ip: "203.0.113.9, 198.51.100.4" });
-  assert.equal(res2.status, 200);
+  // A forwarding header does not name the client.
+  const isti = await posalji({ korisnickoIme: "ana", lozinka: LOZINKA }, { ip: "203.0.113.9", headers: { "x-forwarded-for": "198.51.100.4" } });
+  assert.equal(isti.status, 429);
+  assert.equal((await posalji({ korisnickoIme: "ana", lozinka: LOZINKA }, { ip: "198.51.100.4" })).status, 200);
+});
+
+test("without a known address: the limit per name holds, and other names are not closed by it", async () => {
+  const bez = (ime, lozinka, headers = {}) => posalji({ korisnickoIme: ime, lozinka }, { ip: null, headers });
+  for (let i = 0; i < 5; i += 1) await neuspjesna(await bez("ivo", "kriva", { "x-forwarded-for": `203.0.113.${i}` }));
+  assert.equal((await bez("ivo", "kriva")).status, 429, "five attempts per name");
+  // A refused attempt takes nothing from the shared key; a success gives its own back.
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal((await bez("ivo", "kriva")).status, 429);
+    assert.equal((await bez("ana", LOZINKA)).status, 200);
+  }
+  // The shared key still bounds the work (8 here).
+  for (const ime of ["a01", "a02", "a03"]) await neuspjesna(await bez(ime, "kriva"));
+  const res = await bez("ana", LOZINKA);
+  assert.equal(res.status, 429);
+  assert.equal(res.headers.get("retry-after"), String(15 * 60));
+  assert.equal((await bez("ana", LOZINKA, { "x-ductura-klijent": "203.0.113.7", "x-ductura-front-token": "g".repeat(40) })).status, 429);
+  // Neither a client the front vouches for nor the front without an address shares that key.
+  assert.equal((await posalji({ korisnickoIme: "ana", lozinka: LOZINKA })).status, 200);
+  assert.equal((await bez("ana", LOZINKA, { "x-ductura-front-token": FRONT_TOKEN })).status, 200);
+});
+
+test("without DUCTURA_ADMIN_FRONT_TOKEN nobody can name an address, and the login works", async (t) => {
+  t.after(() => {
+    process.env.DUCTURA_ADMIN_FRONT_TOKEN = FRONT_TOKEN;
+  });
+  for (const v of [undefined, "", "kratko"]) {
+    if (v === undefined) delete process.env.DUCTURA_ADMIN_FRONT_TOKEN;
+    else process.env.DUCTURA_ADMIN_FRONT_TOKEN = v;
+    const zahtjev = new Request("http://localhost/", { headers: { ...odFronta("203.0.113.7"), "x-ductura-front-token": v || "x" } });
+    assert.equal(klijentIzZahtjeva(zahtjev, v), BEZ_DOKAZA);
+    assert.equal((await posalji({ korisnickoIme: "ana", lozinka: LOZINKA })).status, 200);
+  }
 });
 
 test("parallel attempts cannot pass the limit together; success gives its attempt back", async () => {
@@ -227,16 +269,11 @@ test("limiter: bounded number of keys, retry-after at least 1 s", () => {
   assert.equal(o.zauzmi(["x"], 5000).dopusteno, true);
 });
 
-test("name normalisation and the client IP", () => {
+test("name normalisation", () => {
   assert.equal(normalizirajIme("  Ana.K_1-x "), "ana.k_1-x");
   for (const bad of ["ab", " ab ", "a".repeat(41), "ana k", "ánа", "an\na", null, 5, "x".repeat(300)]) {
     assert.equal(normalizirajIme(bad), null, String(bad));
   }
-  const ip = (xff) => ipIzZahtjeva(new Request(URL, { headers: xff === undefined ? {} : { "x-forwarded-for": xff } }));
-  assert.equal(ip(undefined), "nepoznata");
-  assert.equal(ip(""), "nepoznata");
-  assert.equal(ip("1.1.1.1, 2.2.2.2 "), "2.2.2.2");
-  assert.equal(ip("x".repeat(65)), "nepoznata");
 });
 
 test("GET /api/admin/ja: the admin of the cookie, else 401", async () => {
@@ -263,7 +300,7 @@ test("login: a success leaves one trail row; a failure leaves none; no row means
   const zahtjev = (body, ip) =>
     new Request(URL, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-forwarded-for": ip },
+      headers: { "content-type": "application/json", ...odFronta(ip) },
       body: JSON.stringify(body),
     });
   const ok = await posalji({ korisnickoIme: " Ana ", lozinka: LOZINKA });
