@@ -158,6 +158,7 @@ test("403 nije_operater: its own outcome; any other 403 is retried", async () =>
   assert.equal(r.ishod, "nije_operater");
   assert.equal(r.status, 403);
   assert.match(r.poruka, /403 nije_operater/);
+  assert.match(r.poruka, /zaseban operaterski račun/);
   for (const body of [{}, null, { greska: "drugo" }]) {
     odgovori(403, body);
     assert.equal((await posaljiInstituciju(PAYLOAD, OPERACIJA, klijent)).ishod, "ponovi", JSON.stringify(body));

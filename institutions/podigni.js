@@ -166,7 +166,7 @@ export async function posaljiInstituciju(payload, operacija, { url, token, timeo
     return {
       ishod: "nije_operater",
       status: s,
-      poruka: "Institution_server: 403 nije_operater, ustanovu osniva samo operater platforme; zahtjev čeka drugog operatera",
+      poruka: "Institution_server: 403 nije_operater, ustanovu osniva samo operater platforme; administrator aplikacije za to treba zaseban operaterski račun; zahtjev čeka drugog operatera",
     };
   }
   if (s === 401) return { ishod: "ponovi", status: s, poruka: "Institution_server odbija token (401)" };
