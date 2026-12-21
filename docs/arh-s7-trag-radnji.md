@@ -5,7 +5,7 @@ Plan ARHITEKTURA-ULOGA (ductura/.github#232), odluka O1: operater, admin aplikac
 ## Stanje prije ARH-S7
 
 - Računi: tablica `admin.platform_admin`, korisničko ime i lozinka (argon2id). Stvara ih `pnpm admin:stvori` na poslužitelju.
-- Prijava: `POST /api/admin/prijava`, samo ime i lozinka. **Drugog faktora nema.** Sesija je HMAC token u kolačiću `ductura_admin`, 8 h.
+- Prijava: `POST /api/admin/prijava`, ime i lozinka (ugovor Ductus#2028 §3.4). Sesija je potpisani token u kolačiću `ductura_admin`, 8 h.
 - Trag: nije postojao. `instance_provisioning` broji pokušaje, ali ne bilježi tko ih je pokrenuo.
 
 ## Radnje
@@ -30,7 +30,7 @@ Radnja koja nešto mijenja ne događa se ako se red traga ne može upisati. Jedi
 
 ## Sljedeći koraci (ne u ovom PR-u)
 
-1. Prijava u APS bez drugog faktora: O1 je rješava selidbom identiteta u SRV. Novi način prijave ovdje se ne uvodi; odluku čeka koordinator.
+1. FIDO2 za operatere dolazi s identitetom iz SRV-a (O1). Ovaj PR ne uvodi nov način prijave; redoslijed određuje koordinator.
 2. `admin.platform_admin`, `pnpm admin:stvori`, `/api/admin/prijava`, `/odjava`, `/ja`: zamijeniti identitetom iz SRV-a, zatim ukloniti.
 3. `institutions.bind_account`: ukloniti novom migracijom kad SRV preuzme vezanje osobe uz račun.
 4. Konzolne radnje bilježe se bez imena osobe; nakon selidbe identiteta i one trebaju aktera.
