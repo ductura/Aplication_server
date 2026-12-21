@@ -44,6 +44,8 @@ const MAX_ODGOVOR = 4 * 1024;
 const TIMEOUT_MS = 10_000;
 // Institution_server's FIDO2 confirmation of a session lasts 15 minutes.
 const FIDO2_SVJEZINA_MS = 15 * 60 * 1000;
+// How far the clocks of the two servers may differ.
+const RAZLIKA_SATOVA_MS = 60_000;
 const NO_STORE = { "Cache-Control": "no-store" };
 
 const json = (body, status, kolacici = [], dodatno = {}) => {
@@ -169,7 +171,7 @@ export function napraviPocetak({
 
 /**
  * The redeemed identity, or the closed reason it was refused.
- * @returns {Promise<{subjekt: string, istjeceMs: number} | {odbijeno: "kod" | "uloga" | "odgovor" | "token" | "nedostupno"}>}
+ * @returns {Promise<{subjekt: string, istjeceMs: number} | {odbijeno: "kod" | "uloga" | "istjece" | "odgovor" | "token" | "nedostupno"}>}
  */
 export async function iskoristiKod({ code, state }, { interniUrl, token }, { dohvati = fetch, sad = Date.now } = {}) {
   let res;
@@ -213,16 +215,20 @@ export async function iskoristiKod({ code, state }, { interniUrl, token }, { doh
   const potvrdaMs = typeof o.fido2PotvrdenoU === "string" ? Date.parse(o.fido2PotvrdenoU) : NaN;
   const now = sad();
   if (!Number.isFinite(istjeceMs) || !Number.isFinite(potvrdaMs)) return { odbijeno: "odgovor" };
-  if (potvrdaMs > now + 60_000 || potvrdaMs < now - FIDO2_SVJEZINA_MS) return { odbijeno: "odgovor" };
-  if (istjeceMs <= now) return { odbijeno: "odgovor" };
+  if (potvrdaMs > now + RAZLIKA_SATOVA_MS) return { odbijeno: "odgovor" };
+  // Refused either way. Just past the limit it is the clock of this server
+  // running ahead, so the operator is told to confirm again.
+  const prekoracenjeMs = Math.max(now - FIDO2_SVJEZINA_MS - potvrdaMs, now - istjeceMs + 1);
+  if (prekoracenjeMs > 0) return { odbijeno: prekoracenjeMs < RAZLIKA_SATOVA_MS ? "istjece" : "odgovor" };
   return { subjekt, istjeceMs };
 }
 
 const POTVRDA_ISTJECE = "Potvrda sigurnosnim ključem uskoro istječe. Potvrdi ponovno ključem, pa pokreni prijavu.";
-const STATUS = { kod: 401, uloga: 403, odgovor: 502, token: 503, nedostupno: 503 };
+const STATUS = { kod: 401, uloga: 403, istjece: 409, odgovor: 502, token: 503, nedostupno: 503 };
 const GRESKA = {
   kod: "prijava_istekla",
   uloga: "nije_operater",
+  istjece: "potvrda_istjece",
   odgovor: "prijava_nije_dostupna",
   token: "prijava_nije_dostupna",
   nedostupno: "prijava_nije_dostupna",
@@ -267,6 +273,7 @@ export function napraviPovratak({
       if (r.odbijeno !== "kod") console.error(JSON.stringify({ event: "admin_prijava_srv", razlog: r.odbijeno }));
       const tijelo = { greska: GRESKA[r.odbijeno] };
       if (r.odbijeno === "kod") tijelo.poruka = "Prijava je istekla, pokušaj ponovno.";
+      if (r.odbijeno === "istjece") tijelo.poruka = POTVRDA_ISTJECE;
       return json(tijelo, STATUS[r.odbijeno], [obrisi]);
     }
     let sesija;
