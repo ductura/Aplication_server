@@ -6,14 +6,22 @@
 // earlier run) is sent as
 //   POST {INSTITUTION_SERVER_URL}/internal/v1/institutions
 //   Authorization: Bearer {DUCTURA_PROVISIONING_TOKEN}
-//   {slug, displayName, aaiHomeOrg, oidcIssuer, seats}
+//   {slug, displayName, aaiHomeOrg, oidcIssuer, seats, operatorSubject, requestRef}
 // and then:
 //   201 or 200          -> aktivna, institutionId kept as institution_server_id
-//   409 or 400          -> greska with Institution_server's code (final)
+//   409 or 400          -> greska with Institution_server's code
+//   403 nije_operater   -> stays u_izradi without an operator (below)
 //   anything else, a network error or a timeout -> stays u_izradi, retried
 // on the next run (`pnpm instance:podigni`).
+//
+// operatorSubject is the person signed in through Institution_server who
+// created or retried the request (operaterIz), never configuration. A request
+// without one waits: the console run reports it and does not send it, and a
+// signed-in operator raises it with "ponovi". The same retry reopens greska,
+// but only for neispravan_unos; every other code is final.
 import { fileURLToPath } from "node:url";
 
+import { SRV_SUBJEKT } from "../lib/admin-sesija.js";
 import { dohvatiPool } from "./db.js";
 
 export const PUTANJA = "/internal/v1/institutions";
@@ -25,6 +33,19 @@ const KOD = /^[a-z0-9_]{1,64}$/;
 // Advisory lock class of the provisioner; the second key is the request, so
 // one request is never sent by two runs at once.
 const LOCK_ID = 110_902;
+/** The only greska code a signed-in operator may retry. */
+export const KOD_ZA_PONOVNO = "neispravan_unos";
+
+/**
+ * The operator behind an admin session: the Institution_server subject of a
+ * login through Institution_server, or null for the local login.
+ * @param {ReturnType<typeof import("../lib/admin-sesija.js").adminIzZahtjeva>} admin
+ */
+export const operaterIz = (admin) =>
+  admin?.izvor === "srv" && SRV_SUBJEKT.test(admin.korisnickoIme) ? admin.korisnickoIme : null;
+
+/** requestRef of the contract: the same for every attempt of one request. */
+export const referenca = (institutionId) => `aps:${institutionId}`;
 
 export class PodizanjeGreska extends Error {
   constructor(poruka) {
@@ -57,8 +78,12 @@ export function konfiguracija(env = process.env) {
   return { url: `${u.origin}${u.pathname.replace(/\/+$/, "")}${PUTANJA}`, token };
 }
 
-/** The request body of §2, built from a frozen provisioning payload. */
-export function tijeloZahtjeva(p) {
+/**
+ * The request body of contract v2, built from a frozen provisioning payload.
+ * @param {object} p
+ * @param {{operatorSubject: string, requestRef: string}} operacija
+ */
+export function tijeloZahtjeva(p, { operatorSubject, requestRef }) {
   const ok =
     p &&
     p.format === FORMAT &&
@@ -70,12 +95,15 @@ export function tijeloZahtjeva(p) {
     typeof p.accounts === "object" &&
     ULOGE.every((u) => Number.isSafeInteger(p.accounts[u]) && p.accounts[u] >= 0);
   if (!ok) throw new PodizanjeGreska(`payload nije ${FORMAT}`);
+  if (!SRV_SUBJEKT.test(operatorSubject)) throw new PodizanjeGreska("operatorSubject nije subjekt računa");
   return {
     slug: p.slug,
     displayName: p.display_name,
     aaiHomeOrg: p.aai_home_org,
     oidcIssuer: p.oidc_issuer,
     seats: Object.fromEntries(ULOGE.map((u) => [u, p.accounts[u]])),
+    operatorSubject,
+    requestRef,
   };
 }
 
@@ -89,14 +117,16 @@ async function procitajJson(res) {
 
 /**
  * Sends one payload to Institution_server. Never throws: the outcome is
- * aktivna (with institutionId), greska (final, with code) or ponovi (retry).
+ * aktivna (with institutionId), greska (with code), nije_operater (another
+ * operator has to retry) or ponovi (the next run retries).
  * @param {object} payload
+ * @param {{operatorSubject: string, requestRef: string}} operacija
  * @param {{url: string, token: string, timeoutMs?: number}} klijent
  */
-export async function posaljiInstituciju(payload, { url, token, timeoutMs = TIMEOUT_MS }) {
+export async function posaljiInstituciju(payload, operacija, { url, token, timeoutMs = TIMEOUT_MS }) {
   let tijelo;
   try {
-    tijelo = tijeloZahtjeva(payload);
+    tijelo = tijeloZahtjeva(payload, operacija);
   } catch (err) {
     return { ishod: "greska", kod: "neispravan_payload", poruka: err.message };
   }
@@ -132,31 +162,102 @@ export async function posaljiInstituciju(payload, { url, token, timeoutMs = TIME
     const polje = typeof body?.polje === "string" ? ` (polje ${body.polje.slice(0, 64)})` : "";
     return { ishod: "greska", status: s, kod, poruka: poruka(`Institution_server: ${s} ${kod}${polje}`) };
   }
+  if (s === 403 && body?.greska === "nije_operater") {
+    return {
+      ishod: "nije_operater",
+      status: s,
+      poruka: "Institution_server: 403 nije_operater, ustanovu osniva samo operater platforme; administrator aplikacije za to treba zaseban operaterski račun; zahtjev čeka drugog operatera",
+    };
+  }
   if (s === 401) return { ishod: "ponovi", status: s, poruka: "Institution_server odbija token (401)" };
   if (s >= 500) return { ishod: "ponovi", status: s, poruka: `Institution_server: greška ${s}` };
   return { ishod: "ponovi", status: s, poruka: `Institution_server: neočekivan odgovor ${s}` };
 }
 
+// What one attempt may take; $2 is the operator of a retry, or NULL.
+const ZA_SLANJE = `((state IN ('zatrazena', 'u_izradi') AND coalesce($2::uuid, operator_subject) IS NOT NULL)
+  OR ($2::uuid IS NOT NULL AND state = 'greska' AND error_code = '${KOD_ZA_PONOVNO}'))`;
+
 /**
  * Raises every pending request, oldest first, or only the one given by
- * institutionId. Returns one result per request.
- * @param {{pool?: import("pg").Pool, klijent?: {url: string, token: string, timeoutMs?: number}, institutionId?: string}} [opcije]
+ * institutionId. Returns one result per request; one without an operator is
+ * not sent and has `cekaOperatera`.
+ *
+ * `operater` (only with institutionId) is the signed-in operator of a retry:
+ * the request is sent for that person, also from greska neispravan_unos.
+ * `uTransakciji(client, {stanje, kodGreske})` writes in the transaction that
+ * starts the attempt; when it throws, nothing changes and nothing is sent.
+ * @param {{pool?: import("pg").Pool, klijent?: {url: string, token: string, timeoutMs?: number}, institutionId?: string, operater?: string, uTransakciji?: Function}} [opcije]
  */
-export async function podigniInstance({ pool, klijent, institutionId } = {}) {
+export async function podigniInstance({ pool, klijent, institutionId, operater, uTransakciji } = {}) {
+  if (operater !== undefined && !(institutionId && SRV_SUBJEKT.test(operater))) {
+    throw new TypeError("operater ide samo uz jednu instituciju i mora biti subjekt računa");
+  }
   const izvor = pool ?? dohvatiPool();
   const veza = klijent ?? konfiguracija();
   const { rows } = await izvor.query(
-    `SELECT institution_id FROM institutions.instance_provisioning
-     WHERE state IN ('zatrazena', 'u_izradi') AND ($1::uuid IS NULL OR institution_id = $1)
+    `SELECT institution_id, payload->>'slug' AS slug, ${ZA_SLANJE} AS za_slanje
+     FROM institutions.instance_provisioning
+     WHERE (state IN ('zatrazena', 'u_izradi') OR ${ZA_SLANJE}) AND ($1::uuid IS NULL OR institution_id = $1)
      ORDER BY requested_at, institution_id`,
-    [institutionId ?? null],
+    [institutionId ?? null, operater ?? null],
   );
   const rezultati = [];
-  for (const { institution_id: id } of rows) rezultati.push(await podigniJednu(izvor, veza, id));
+  for (const r of rows) {
+    rezultati.push(
+      r.za_slanje
+        ? await podigniJednu(izvor, veza, r.institution_id, { operater, uTransakciji })
+        : cekaOperatera(r.institution_id, r.slug),
+    );
+  }
   return rezultati;
 }
 
-async function podigniJednu(izvor, veza, id) {
+const cekaOperatera = (id, slug, stanje = null, poruka = "zahtjev čeka prijavljenog operatera") => ({
+  id,
+  slug,
+  stanje,
+  poruka,
+  cekaOperatera: true,
+});
+
+/**
+ * Marks the request u_izradi for this attempt, together with what
+ * `uTransakciji` writes. Returns null when there is nothing to send.
+ */
+async function zapocni(client, id, { operater, uTransakciji }) {
+  await client.query("BEGIN");
+  try {
+    const {
+      rows: [prije],
+    } = await client.query(
+      `SELECT state, error_code FROM institutions.instance_provisioning
+       WHERE institution_id = $1 AND ${ZA_SLANJE} FOR UPDATE`,
+      [id, operater ?? null],
+    );
+    let req = null;
+    if (prije) {
+      ({
+        rows: [req],
+      } = await client.query(
+        `UPDATE institutions.instance_provisioning
+         SET state = 'u_izradi', error_code = NULL, operator_subject = coalesce($2::uuid, operator_subject),
+             attempts = attempts + 1, last_attempt_at = now()
+         WHERE institution_id = $1
+         RETURNING payload, operator_subject`,
+        [id, operater ?? null],
+      ));
+      await uTransakciji?.(client, { stanje: prije.state, kodGreske: prije.error_code });
+    }
+    await client.query("COMMIT");
+    return req;
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  }
+}
+
+async function podigniJednu(izvor, veza, id, opcije) {
   const client = await izvor.connect();
   try {
     const {
@@ -164,18 +265,14 @@ async function podigniJednu(izvor, veza, id) {
     } = await client.query("SELECT pg_try_advisory_lock($1, hashtext($2::text)) AS ok", [LOCK_ID, id]);
     if (!ok) return { id, stanje: null, poruka: "zahtjev upravo podiže drugo pokretanje" };
     try {
-      const {
-        rows: [req],
-      } = await client.query(
-        `UPDATE institutions.instance_provisioning
-         SET state = 'u_izradi', attempts = attempts + 1, last_attempt_at = now()
-         WHERE institution_id = $1 AND state IN ('zatrazena', 'u_izradi')
-         RETURNING payload`,
-        [id],
-      );
+      const req = await zapocni(client, id, opcije);
       if (!req) return { id, stanje: null };
       const slug = req.payload?.slug;
-      const r = await posaljiInstituciju(req.payload, veza);
+      const r = await posaljiInstituciju(
+        req.payload,
+        { operatorSubject: req.operator_subject, requestRef: referenca(id) },
+        veza,
+      );
       if (r.ishod === "aktivna") {
         await client.query(
           `UPDATE institutions.instance_provisioning
@@ -193,11 +290,14 @@ async function podigniJednu(izvor, veza, id) {
         );
         return { id, slug, stanje: "greska", kod: r.kod, poruka: r.poruka };
       }
-      await client.query(`UPDATE institutions.instance_provisioning SET last_error = $2 WHERE institution_id = $1`, [
-        id,
-        r.poruka,
-      ]);
-      return { id, slug, stanje: "u_izradi", poruka: r.poruka };
+      const odbijen = r.ishod === "nije_operater";
+      await client.query(
+        `UPDATE institutions.instance_provisioning
+         SET last_error = $2, operator_subject = CASE WHEN $3 THEN NULL ELSE operator_subject END
+         WHERE institution_id = $1`,
+        [id, r.poruka, odbijen],
+      );
+      return odbijen ? cekaOperatera(id, slug, "u_izradi", r.poruka) : { id, slug, stanje: "u_izradi", poruka: r.poruka };
     } finally {
       await client.query("SELECT pg_advisory_unlock($1, hashtext($2::text))", [LOCK_ID, id]);
     }

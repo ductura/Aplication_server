@@ -64,11 +64,13 @@ function provjeriRacune(racuni) {
 
 /**
  * @param {{fakultetId: string, aaiDomena: string, racuni: Record<string, number>, issuer?: string}} ulaz
- * @param {{pool?: import("pg").Pool, trag?: {akter: string}}} [opcije] with
+ * @param {{pool?: import("pg").Pool, trag?: {akter: string}, operater?: string | null}} [opcije]
+ *   `operater` is the signed-in operator the request is sent for
+ *   (operaterIz in podigni.js); without one the request waits. With
  *   `trag`, the row in admin.trag_radnji is written in the same transaction,
  *   so the institution exists only together with its trail.
  */
-export async function stvoriInstituciju(ulaz, { pool, trag } = {}) {
+export async function stvoriInstituciju(ulaz, { pool, trag, operater = null } = {}) {
   if (ulaz === null || typeof ulaz !== "object") throw neispravno("ulaz mora biti objekt");
   const fakultet = nadjiFakultet(ulaz.fakultetId);
   if (!fakultet) throw new InstitucijaGreska("nepoznat_fakultet", "fakultetId nije na popisu fakulteta");
@@ -120,9 +122,9 @@ export async function stvoriInstituciju(ulaz, { pool, trag } = {}) {
     const {
       rows: [prov],
     } = await client.query(
-      `INSERT INTO institutions.instance_provisioning (institution_id, payload)
-       VALUES ($1, $2) RETURNING state, requested_at`,
-      [inst.id, payload],
+      `INSERT INTO institutions.instance_provisioning (institution_id, payload, operator_subject)
+       VALUES ($1, $2, $3) RETURNING state, requested_at`,
+      [inst.id, payload, operater],
     );
     if (trag) {
       await zapisiTrag(
@@ -140,7 +142,7 @@ export async function stvoriInstituciju(ulaz, { pool, trag } = {}) {
       issuer: inst.oidc_issuer,
       racuni,
       stvorena: inst.created_at,
-      provisioning: { stanje: prov.state, zatrazeno: prov.requested_at, payload },
+      provisioning: { stanje: prov.state, zatrazeno: prov.requested_at, cekaOperatera: operater === null, payload },
     };
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
@@ -157,6 +159,7 @@ export async function popisInstitucija({ pool = dohvatiPool() } = {}) {
   const { rows } = await pool.query(
     `SELECT i.id, i.fakultet_id, i.slug, i.display_name, i.aai_home_org, i.oidc_issuer, i.created_at,
             p.state, p.requested_at, p.activated_at, p.institution_server_id, p.error_code, p.last_error, p.attempts,
+            (p.state IN ('zatrazena', 'u_izradi') AND p.operator_subject IS NULL) AS ceka_operatera,
             (SELECT coalesce(jsonb_object_agg(c.role, c.n), '{}'::jsonb)
                FROM (SELECT a.role, count(*)::integer AS n FROM institutions.account a
                      WHERE a.institution_id = i.id GROUP BY a.role) c) AS racuni
@@ -180,6 +183,7 @@ export async function popisInstitucija({ pool = dohvatiPool() } = {}) {
       institutionServerId: r.institution_server_id,
       kodGreske: r.error_code,
       zadnjaGreska: r.last_error,
+      cekaOperatera: r.ceka_operatera,
       pokusaja: r.attempts,
     },
   }));

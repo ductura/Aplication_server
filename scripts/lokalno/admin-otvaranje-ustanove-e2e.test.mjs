@@ -6,6 +6,7 @@ import pg from "pg";
 import { primijeniMigracije as migrirajAdmine } from "../../admin/migrate.js";
 import { stvoriAdmina } from "../../admin/stvori.js";
 import { primijeniMigracije as migrirajUstanove } from "../../institutions/migrate.js";
+import { izdajSrvToken } from "../../lib/admin-sesija.js";
 import { pokreniAplikaciju } from "./int06-aplikacija.mjs";
 
 const SRV = "http://127.0.0.1:4000";
@@ -38,7 +39,8 @@ function post(body, headers = {}) {
   };
 }
 
-test("INT-06: administrator platforme otvara ustanovu, Institution_server potvrđuje spremnost", async (t) => {
+/** Checks the local stack, prepares the database and starts the app with a one-faculty catalog. */
+async function pripremi(t, dodatniEnv = {}) {
   const databaseUrl = testnaBaza();
   const tokenFile = process.env.INT06_PROVISIONING_TOKEN_FILE;
   assert.ok(tokenFile, "Zadaj INT06_PROVISIONING_TOKEN_FILE iz lokalnog stoga INT-01.");
@@ -72,21 +74,32 @@ test("INT-06: administrator platforme otvara ustanovu, Institution_server potvr�
     await pool.end();
   }
 
+  const tajna = randomBytes(32).toString("base64url");
   const app = await pokreniAplikaciju(t, fakultet, {
     DATABASE_URL: databaseUrl,
-    DUCTURA_ADMIN_TOKEN_SECRET: randomBytes(32).toString("base64url"),
+    DUCTURA_ADMIN_TOKEN_SECRET: tajna,
     DUCTURA_PROVISIONING_TOKEN: token,
     INSTITUTION_SERVER_URL: SRV,
     AAI_OIDC_ISSUER: ISSUER,
+    ...dodatniEnv,
   });
-
   const zabranjeno = await zahtjev(`${app}${ADMIN_RUTA}`, 401, post(ulaz));
   assert.equal((await zabranjeno.json()).error, "nije_prijavljen");
-  const prijava = await zahtjev(`${app}/api/admin/prijava`, 200, post({ korisnickoIme, lozinka }));
-  assert.equal((await prijava.json()).korisnickoIme, korisnickoIme);
-  const cookie = prijava.headers.getSetCookie().find((value) => value.startsWith("ductura_admin="));
-  assert.ok(cookie, "Prijava mora izdati sesijski kolačić administratora.");
-  const sesija = { cookie: cookie.split(";", 1)[0] };
+  return { app, tajna, slug, aaiDomena, fakultet, racuni, ulaz, interna, provjeraSpremnosti, korisnickoIme, lozinka };
+}
+
+test("INT-06: operater platforme otvara ustanovu, Institution_server potvrđuje spremnost", async (t) => {
+  const operater = process.env.INT06_OPERATER_SUBJEKT;
+  assert.match(operater ?? "", /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/,
+    "Zadaj INT06_OPERATER_SUBJEKT: ID računa operatera platforme iz lokalnog stoga INT-01.");
+  const { app, tajna, slug, aaiDomena, fakultet, racuni, ulaz, interna, provjeraSpremnosti, korisnickoIme, lozinka } =
+    await pripremi(t, { DUCTURA_ADMIN_PRIJAVA_SRV: "1" });
+
+  // The sign-in through Institution_server has its own tests. This one starts from the session it issues.
+  await zahtjev(`${app}/api/admin/prijava`, 404, post({ korisnickoIme, lozinka }));
+  process.env.DUCTURA_ADMIN_TOKEN_SECRET = tajna;
+  t.after(() => delete process.env.DUCTURA_ADMIN_TOKEN_SECRET);
+  const sesija = { cookie: `ductura_admin=${izdajSrvToken(operater, Date.now() + 10 * 60_000, Date.now()).token}` };
 
   const katalog = await zahtjev(`${app}/api/admin/fakulteti`, 200, { headers: sesija });
   assert.deepEqual((await katalog.json()).fakulteti, [fakultet]);
@@ -108,4 +121,24 @@ test("INT-06: administrator platforme otvara ustanovu, Institution_server potvr�
   assert.equal(spremljena.id, id);
   assert.equal(spremljena.provisioning.stanje, "aktivna");
   assert.equal(spremljena.provisioning.institutionServerId, institutionId);
+});
+
+test("INT-06: lokalna prijava lozinkom sprema zahtjev, ali ne podiže ustanovu", async (t) => {
+  const { app, fakultet, ulaz, interna, provjeraSpremnosti, korisnickoIme, lozinka } =
+    await pripremi(t, { DUCTURA_ADMIN_PRIJAVA_SRV: "" });
+  const prijava = await zahtjev(`${app}/api/admin/prijava`, 200, post({ korisnickoIme, lozinka }));
+  assert.equal((await prijava.json()).korisnickoIme, korisnickoIme);
+  const cookie = prijava.headers.getSetCookie().find((value) => value.startsWith("ductura_admin="));
+  assert.ok(cookie, "Prijava mora izdati sesijski kolačić administratora.");
+  const sesija = { cookie: cookie.split(";", 1)[0] };
+
+  const katalog = await zahtjev(`${app}/api/admin/fakulteti`, 200, { headers: sesija });
+  assert.deepEqual((await katalog.json()).fakulteti, [fakultet]);
+  const stvorena = await zahtjev(`${app}${ADMIN_RUTA}`, 201, post(ulaz, sesija));
+  const { id, provisioning } = (await stvorena.json()).institucija;
+  assert.equal(provisioning.stanje, "zatrazena");
+  assert.equal(provisioning.cekaOperatera, true);
+  const ponovljeno = await zahtjev(`${app}${ADMIN_RUTA}/${id}/ponovi`, 403, post({}, sesija));
+  assert.equal((await ponovljeno.json()).error, "potreban_operater");
+  await zahtjev(interna, 404, provjeraSpremnosti);
 });

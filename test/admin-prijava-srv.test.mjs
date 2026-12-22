@@ -363,6 +363,7 @@ test("return: no trail row means no session; refusals map to closed answers with
     for (const [odbijeno, status, kod] of [
       ["kod", 401, "prijava_istekla"],
       ["uloga", 403, "nije_operater"],
+      ["istjece", 409, "potvrda_istjece"],
       ["odgovor", 502, "prijava_nije_dostupna"],
       ["token", 503, "prijava_nije_dostupna"],
       ["nedostupno", 503, "prijava_nije_dostupna"],
@@ -373,7 +374,11 @@ test("return: no trail row means no session; refusals map to closed answers with
         zapisi: () => assert.fail("trail written"),
       })(zahtjev());
       assert.equal(res.status, status, odbijeno);
-      const poruka = odbijeno === "kod" ? { poruka: "Prijava je istekla, pokušaj ponovno." } : {};
+      const poruke = {
+        kod: "Prijava je istekla, pokušaj ponovno.",
+        istjece: "Potvrda sigurnosnim ključem uskoro istječe. Potvrdi ponovno ključem, pa pokreni prijavu.",
+      };
+      const poruka = poruke[odbijeno] ? { poruka: poruke[odbijeno] } : {};
       assert.deepEqual(await res.json(), { greska: kod, ...poruka });
       assert.equal(res.headers.getSetCookie().length, 1, "only the state cookie is cleared");
     }
@@ -432,7 +437,11 @@ test("exchange: one POST with the login token; the answer is checked field by fi
     [dohvati(200, odgovorSrv({ subjekt: "ana" })), "odgovor"],
     [dohvati(200, odgovorSrv({ fido2PotvrdenoU: new Date(NOW - 16 * 60_000).toISOString() })), "odgovor"],
     [dohvati(200, odgovorSrv({ fido2PotvrdenoU: new Date(NOW + 5 * 60_000).toISOString() })), "odgovor"],
-    [dohvati(200, odgovorSrv({ istjece: new Date(NOW - 1).toISOString() })), "odgovor"],
+    // This server's clock slightly ahead: still refused, with its own reason.
+    [dohvati(200, odgovorSrv({ istjece: new Date(NOW).toISOString() })), "istjece"],
+    [dohvati(200, odgovorSrv({ istjece: new Date(NOW - 30_000).toISOString() })), "istjece"],
+    [dohvati(200, odgovorSrv({ istjece: new Date(NOW - 61_000).toISOString() })), "odgovor"],
+    [dohvati(200, odgovorSrv({ fido2PotvrdenoU: new Date(NOW - 15 * 60_000 - 30_000).toISOString() })), "istjece"],
     [dohvati(200, odgovorSrv({ istjece: "sutra" })), "odgovor"],
     [dohvati(200, "nije json"), "odgovor"],
     [dohvati(200, "[]"), "odgovor"],

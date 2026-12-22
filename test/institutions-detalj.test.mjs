@@ -7,18 +7,22 @@ import { before, test } from "node:test";
 import * as detaljRoute from "../app/api/admin/institutions/[id]/route.js";
 import * as ponoviRoute from "../app/api/admin/institutions/[id]/ponovi/route.js";
 import { dohvatiDetalj, obradiDetalj, obradiPonovi } from "../institutions/detalj.js";
-import { izdajToken, TRAJANJE_S } from "../lib/admin-sesija.js";
+import { izdajSrvToken, izdajToken, TRAJANJE_S } from "../lib/admin-sesija.js";
 
 const ID = "3f1c2b8e-7a4d-4e1b-9c2a-5d6e7f8a9b0c";
 const URL = `http://localhost/api/admin/institutions/${ID}`;
 
+const OPERATER = "11111111-1111-4111-8111-111111111111";
+
 before(() => {
+  process.env.DUCTURA_ADMIN_PRIJAVA_SRV = "1";
   process.env.DUCTURA_ADMIN_TOKEN_SECRET = "d".repeat(40);
 });
 
 const zahtjev = (cookie, method = "GET") =>
   new Request(URL, { method, headers: cookie === undefined ? {} : { cookie } });
-const prijavljen = () => `ductura_admin=${izdajToken("ana")}`;
+const srvToken = () => izdajSrvToken(OPERATER, Date.now() + 10 * 60_000, Date.now()).token;
+const prijavljen = () => `ductura_admin=${srvToken()}`;
 
 const detalj = (stanje, extra = {}) => ({
   id: ID,
@@ -51,7 +55,9 @@ const nedostupno = {
 
 test("no, forged or expired admin session: 401 on both routes before anything else runs", async () => {
   const expired = izdajToken("ana", Date.now() - TRAJANJE_S * 1000 - 1000);
-  for (const cookie of [undefined, "", `ductura_admin=${izdajToken("ana")}x`, `ductura_admin=${expired}`]) {
+  // With the Institution_server login on, a valid local session is no session.
+  const tokeni = [`${srvToken()}x`, izdajToken("ana"), `${izdajToken("ana")}x`, expired];
+  for (const cookie of [undefined, "", ...tokeni.map((t) => `ductura_admin=${t}`)]) {
     for (const [obradi, method] of [
       [obradiDetalj, "GET"],
       [obradiPonovi, "POST"],
@@ -97,35 +103,61 @@ test("GET answers with the institution, its request state and the attempts", asy
   assert.equal(institucija.pokusaji.ukupno, 1);
 });
 
-test("POST ponovi on aktivna or greska: 409 without Institution_server", async () => {
-  for (const stanje of ["aktivna", "greska"]) {
-    const deps = { ...nedostupno, dohvati: async () => detalj(stanje) };
+test("POST ponovi on aktivna or a final greska: 409 without Institution_server", async () => {
+  for (const [stanje, kodGreske] of [
+    ["aktivna", null],
+    ["greska", null],
+    ["greska", "slug_zauzet"],
+    ["greska", "domena_zauzeta"],
+    ["greska", "neispravan_payload"],
+  ]) {
+    const deps = { ...nedostupno, dohvati: async () => detalj(stanje, { kodGreske }) };
     const res = await obradiPonovi(zahtjev(prijavljen(), "POST"), ID, deps);
-    assert.equal(res.status, 409, stanje);
+    assert.equal(res.status, 409, `${stanje} ${kodGreske}`);
     assert.deepEqual(await res.json(), { error: "stanje_konacno", stanje });
   }
 });
 
-test("POST ponovi on zatrazena or u_izradi makes one attempt and answers with the new state", async () => {
-  for (const prije of ["zatrazena", "u_izradi"]) {
-    let stanje = prije;
+test("POST ponovi with the local password login: 403 potreban_operater, nothing is tried", async () => {
+  delete process.env.DUCTURA_ADMIN_PRIJAVA_SRV;
+  try {
+    const cookie = `ductura_admin=${izdajToken("ana")}`;
+    const res = await obradiPonovi(zahtjev(cookie, "POST"), ID, { ...nedostupno, dohvati: async () => detalj("u_izradi") });
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).error, "potreban_operater");
+  } finally {
+    process.env.DUCTURA_ADMIN_PRIJAVA_SRV = "1";
+  }
+});
+
+test("POST ponovi on zatrazena, u_izradi or greska neispravan_unos makes one attempt as the signed-in operator", async () => {
+  for (const [prije, kodGreske] of [
+    ["zatrazena", null],
+    ["u_izradi", null],
+    ["greska", "neispravan_unos"],
+  ]) {
+    let sada = detalj(prije, { kodGreske });
     const pozivi = [];
     const trag = [];
     const res = await obradiPonovi(zahtjev(prijavljen(), "POST"), ID, {
-      dohvati: async () => detalj(stanje),
+      dohvati: async () => sada,
       konfiguriraj: () => ({ url: "http://x/internal/v1/institutions", token: "t" }),
-      zapisi: async (z) => trag.push(z),
+      zapisi: async (z, client) => trag.push([z, client]),
       podigni: async (o) => {
-        assert.equal(trag.length, 1, "the trail row comes before the attempt");
         pozivi.push(o);
-        stanje = "aktivna";
+        await o.uTransakciji("client", { stanje: prije, kodGreske });
+        sada = detalj("aktivna");
         return [{ id: ID, stanje: "aktivna" }];
       },
     });
     assert.equal(res.status, 200);
     assert.equal(pozivi.length, 1);
     assert.equal(pozivi[0].institutionId, ID);
-    assert.deepEqual(trag, [{ akter: "ana", radnja: "podizanje_ponovljeno", institutionId: ID, pojedinosti: { stanje: prije } }]);
+    assert.equal(pozivi[0].operater, OPERATER);
+    const pojedinosti = kodGreske ? { stanje: prije, kodGreske } : { stanje: prije };
+    assert.deepEqual(trag, [
+      [{ akter: OPERATER, radnja: "podizanje_ponovljeno", institutionId: ID, pojedinosti }, "client"],
+    ]);
     assert.equal((await res.json()).institucija.provisioning.stanje, "aktivna");
   }
 });
@@ -163,7 +195,10 @@ test("POST ponovi: when the trail row cannot be written, Institution_server is n
       zapisi: async () => {
         throw new Error("trag nedostupan");
       },
-      podigni: async () => assert.fail("Institution_server reached without a trail row"),
+      podigni: async (o) => {
+        await o.uTransakciji("client", { stanje: "zatrazena", kodGreske: null });
+        assert.fail("Institution_server reached without a trail row");
+      },
     }),
     /trag nedostupan/,
   );

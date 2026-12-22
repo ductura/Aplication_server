@@ -205,6 +205,11 @@ test("instance state only moves zatrazena -> u_izradi -> aktivna, and the payloa
     pool.query("UPDATE institutions.instance_provisioning SET payload = '{}' WHERE institution_id = $1", [id]),
     /immutable/,
   );
+  await assert.rejects(set("u_izradi"), /provisioning needs an operator/);
+  await pool.query(
+    "UPDATE institutions.instance_provisioning SET operator_subject = '11111111-1111-4111-8111-111111111111' WHERE institution_id = $1",
+    [id],
+  );
   await set("u_izradi");
   await assert.rejects(set("zatrazena"), /from u_izradi to zatrazena/);
   await set("aktivna");

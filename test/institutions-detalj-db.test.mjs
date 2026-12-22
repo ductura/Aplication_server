@@ -9,14 +9,17 @@ import * as detaljRoute from "../app/api/admin/institutions/[id]/route.js";
 import * as ponoviRoute from "../app/api/admin/institutions/[id]/ponovi/route.js";
 import { primijeniMigracije as primijeniAdminMigracije } from "../admin/migrate.js";
 import { primijeniMigracije } from "../institutions/migrate.js";
+import { obradiPonovi } from "../institutions/detalj.js";
 import { podigniInstance } from "../institutions/podigni.js";
 import { stvoriInstituciju } from "../institutions/stvori.js";
 import { LAZNI_TOKEN, pokreniLazniInstitutionServer } from "../institutions/test-fixtures/lazni-institution-server.js";
-import { izdajToken } from "../lib/admin-sesija.js";
+import { izdajSrvToken, izdajToken } from "../lib/admin-sesija.js";
 
 const DATABASE_URL = process.env.DATABASE_URL;
 const ISSUER = "http://localhost:8090";
-const ENV = ["INSTITUTION_SERVER_URL", "DUCTURA_PROVISIONING_TOKEN", "DUCTURA_ADMIN_TOKEN_SECRET"];
+const ENV = ["INSTITUTION_SERVER_URL", "DUCTURA_PROVISIONING_TOKEN", "DUCTURA_ADMIN_TOKEN_SECRET", "DUCTURA_ADMIN_PRIJAVA_SRV"];
+const OPERATER = "11111111-1111-4111-8111-111111111111";
+const DRUGI = "22222222-2222-4222-8222-222222222222";
 const saved = Object.fromEntries(ENV.map((k) => [k, process.env[k]]));
 let pool;
 let lazni;
@@ -44,6 +47,7 @@ beforeEach(async () => {
   lazni.zahtjevi.length = 0;
   lazni.vratiZadano();
   process.env.DUCTURA_ADMIN_TOKEN_SECRET = "t".repeat(40);
+  process.env.DUCTURA_ADMIN_PRIJAVA_SRV = "1";
   process.env.INSTITUTION_SERVER_URL = lazni.url;
   process.env.DUCTURA_PROVISIONING_TOKEN = LAZNI_TOKEN;
 });
@@ -55,16 +59,17 @@ afterEach(() => {
   }
 });
 
-const stvori = (fakultetId, aaiDomena) =>
-  stvoriInstituciju({ fakultetId, aaiDomena, issuer: ISSUER, racuni: { student: 3, teacher: 2, institution_admin: 1 } }, { pool });
+const stvori = (fakultetId, aaiDomena, operater = OPERATER) =>
+  stvoriInstituciju({ fakultetId, aaiDomena, issuer: ISSUER, racuni: { student: 3, teacher: 2, institution_admin: 1 } }, { pool, operater });
 
-const zahtjev = (id, method, sufiks = "") =>
+const srvToken = (subjekt = OPERATER) => izdajSrvToken(subjekt, Date.now() + 10 * 60_000, Date.now()).token;
+const zahtjev = (id, method, sufiks = "", token = srvToken()) =>
   new Request(`http://localhost/api/admin/institutions/${id}${sufiks}`, {
     method,
-    headers: { cookie: `ductura_admin=${izdajToken("ana")}` },
+    headers: { cookie: `ductura_admin=${token}` },
   });
 const get = (id) => detaljRoute.GET(zahtjev(id, "GET"), { params: Promise.resolve({ id }) });
-const ponovi = (id) => ponoviRoute.POST(zahtjev(id, "POST", "/ponovi"), { params: Promise.resolve({ id }) });
+const ponovi = (id, token) => ponoviRoute.POST(zahtjev(id, "POST", "/ponovi", token), { params: Promise.resolve({ id }) });
 const klijent = () => ({ url: `${lazni.url}/internal/v1/institutions`, token: LAZNI_TOKEN, timeoutMs: 300 });
 
 test("GET returns the institution with its request state, account counts and attempts", async () => {
@@ -103,7 +108,7 @@ test("ponovi turns u_izradi into aktivna and records a new attempt", async () =>
   assert.equal(lazni.zahtjevi.length, 2);
   const trag = async () =>
     (await pool.query("SELECT akter, radnja FROM admin.trag_radnji WHERE institution_id = $1", [id])).rows;
-  assert.deepEqual(await trag(), [{ akter: "ana", radnja: "podizanje_ponovljeno" }]);
+  assert.deepEqual(await trag(), [{ akter: OPERATER, radnja: "podizanje_ponovljeno" }]);
 
   const opet = await ponovi(id);
   assert.equal(opet.status, 409);
@@ -112,7 +117,7 @@ test("ponovi turns u_izradi into aktivna and records a new attempt", async () =>
   assert.equal(lazni.zahtjevi.length, 2, "aktivna: Institution_server is not called again");
 });
 
-test("ponovi on a request still zatrazena raises it; greska is 409 without a call", async () => {
+test("ponovi on a request still zatrazena raises it; greska slug_zauzet is 409 without a call", async () => {
   const a = await stvori("fpzg", "fpzg.example.hr");
   const b = await stvori("fer", "fer.example.hr");
   assert.equal((await ponovi(a.id)).status, 200);
@@ -152,4 +157,96 @@ test("ponovi while another run holds the request is 409 u_toku and makes no atte
     await holder.query("SELECT pg_advisory_unlock(110902, hashtext($1::text))", [id]);
     holder.release();
   }
+});
+
+const red = async (id) =>
+  (
+    await pool.query(
+      "SELECT state, attempts, error_code, operator_subject FROM institutions.instance_provisioning WHERE institution_id = $1",
+      [id],
+    )
+  ).rows[0];
+const tragPodizanja = async (id) =>
+  (await pool.query("SELECT akter, pojedinosti FROM admin.trag_radnji WHERE institution_id = $1 ORDER BY id", [id])).rows;
+
+test("a request without an operator, also one left in u_izradi before v2, is completed by the one who retries it", async () => {
+  const novi = await stvori("fpzg", "fpzg.example.hr", null);
+  const zamrznut = await stvori("fer", "fer.example.hr", null);
+  // The row as the version before 0004 left it: the guard does not allow this today.
+  await pool.query("ALTER TABLE institutions.instance_provisioning DISABLE TRIGGER USER");
+  await pool.query(
+    "UPDATE institutions.instance_provisioning SET state = 'u_izradi', attempts = 1, last_attempt_at = now(), last_error = 'greška 503' WHERE institution_id = $1",
+    [zamrznut.id],
+  );
+  await pool.query("ALTER TABLE institutions.instance_provisioning ENABLE TRIGGER USER");
+
+  for (const [{ id }, stanje] of [
+    [novi, "zatrazena"],
+    [zamrznut, "u_izradi"],
+  ]) {
+    assert.equal((await (await get(id)).json()).institucija.provisioning.cekaOperatera, true);
+    const res = await ponovi(id);
+    assert.equal(res.status, 200);
+    const { provisioning } = (await res.json()).institucija;
+    assert.equal(provisioning.stanje, "aktivna");
+    assert.equal(provisioning.cekaOperatera, false);
+    const { tijelo } = lazni.zahtjevi.at(-1);
+    assert.equal(tijelo.operatorSubject, OPERATER);
+    assert.equal(tijelo.requestRef, `aps:${id}`);
+    assert.deepEqual(await tragPodizanja(id), [{ akter: OPERATER, pojedinosti: { stanje } }]);
+  }
+});
+
+test("greska neispravan_unos is reopened by ponovi, and the trail names the code", async () => {
+  const { id } = await stvori("fpzg", "fpzg.example.hr");
+  lazni.odgovor = () => ({ status: 400, body: { greska: "neispravan_unos", polje: "requestRef" } });
+  assert.equal((await (await ponovi(id)).json()).institucija.provisioning.stanje, "greska");
+  lazni.vratiZadano();
+  const res = await ponovi(id, srvToken(DRUGI));
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).institucija.provisioning.stanje, "aktivna");
+  assert.deepEqual(await red(id), { state: "aktivna", attempts: 2, error_code: null, operator_subject: DRUGI });
+  assert.deepEqual(await tragPodizanja(id), [
+    { akter: OPERATER, pojedinosti: { stanje: "zatrazena" } },
+    { akter: DRUGI, pojedinosti: { stanje: "greska", kodGreske: "neispravan_unos" } },
+  ]);
+});
+
+test("403 nije_operater leaves the request waiting; another operator completes it", async () => {
+  const { id } = await stvori("fpzg", "fpzg.example.hr");
+  lazni.odgovor = () => ({ status: 403, body: { greska: "nije_operater" } });
+  const odbijen = (await (await ponovi(id)).json()).institucija.provisioning;
+  assert.equal(odbijen.stanje, "u_izradi");
+  assert.equal(odbijen.cekaOperatera, true);
+  assert.match(odbijen.zadnjaGreska, /nije_operater/);
+  lazni.vratiZadano();
+  assert.equal((await (await ponovi(id, srvToken(DRUGI))).json()).institucija.provisioning.stanje, "aktivna");
+  assert.equal(lazni.zahtjevi.at(-1).tijelo.operatorSubject, DRUGI);
+});
+
+test("the local password login cannot retry: 403, nothing sent or changed", async () => {
+  delete process.env.DUCTURA_ADMIN_PRIJAVA_SRV;
+  const { id } = await stvori("fpzg", "fpzg.example.hr", null);
+  const prije = await red(id);
+  const res = await ponovi(id, izdajToken("ana"));
+  assert.equal(res.status, 403);
+  assert.equal((await res.json()).error, "potreban_operater");
+  assert.deepEqual(await red(id), prije);
+  assert.deepEqual(await tragPodizanja(id), []);
+  assert.equal(lazni.zahtjevi.length, 0);
+});
+
+test("a trail row that cannot be written rolls the attempt back and nothing is sent", async () => {
+  const { id } = await stvori("fpzg", "fpzg.example.hr", null);
+  const prije = await red(id);
+  await assert.rejects(
+    obradiPonovi(zahtjev(id, "POST", "/ponovi"), id, {
+      zapisi: async () => {
+        throw new Error("trag nedostupan");
+      },
+    }),
+    /trag nedostupan/,
+  );
+  assert.deepEqual(await red(id), prije);
+  assert.equal(lazni.zahtjevi.length, 0);
 });

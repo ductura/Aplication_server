@@ -2,8 +2,9 @@
 // of their instance request. Both are only for a signed-in platform admin
 // (lib/admin-sesija.js, cookie ductura_admin). A new institution is sent to
 // Institution_server at once (institutions/podigni.js); the 201 carries the
-// state that attempt left.
-import { podigniNakonStvaranja } from "../../../../institutions/podigni.js";
+// state that attempt left. It is sent for the operator signed in through
+// Institution_server; with the local login it waits for one (cekaOperatera).
+import { operaterIz, podigniNakonStvaranja } from "../../../../institutions/podigni.js";
 import { InstitucijaGreska, popisInstitucija, stvoriInstituciju } from "../../../../institutions/stvori.js";
 import { adminIzZahtjeva } from "../../../../lib/admin-sesija.js";
 import { procitajOgranicenTekst } from "../../../../lib/ograniceno-tijelo.js";
@@ -46,7 +47,10 @@ export async function POST(request) {
   let institucija;
   try {
     const { fakultetId, aaiDomena, racuni, issuer } = ulaz;
-    institucija = await stvoriInstituciju({ fakultetId, aaiDomena, racuni, issuer }, { trag: { akter: admin.korisnickoIme } });
+    institucija = await stvoriInstituciju({ fakultetId, aaiDomena, racuni, issuer }, {
+      trag: { akter: admin.korisnickoIme },
+      operater: operaterIz(admin),
+    });
   } catch (err) {
     if (err instanceof InstitucijaGreska) return json({ error: err.kod, poruka: err.message }, STATUS[err.kod]);
     throw err;
@@ -54,6 +58,7 @@ export async function POST(request) {
   const r = await podigniNakonStvaranja(institucija.id);
   if (r?.stanje) {
     institucija.provisioning.stanje = r.stanje;
+    institucija.provisioning.cekaOperatera = r.cekaOperatera === true;
     if (r.institutionServerId) institucija.provisioning.institutionServerId = r.institutionServerId;
     if (r.kod) institucija.provisioning.kodGreske = r.kod;
     if (r.poruka) institucija.provisioning.zadnjaGreska = r.poruka;
